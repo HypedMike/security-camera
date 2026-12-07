@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Days, Local, TimeDelta};
+use chrono::{DateTime, Days, Local, NaiveDate, TimeDelta};
 use jpeg_encoder::{ColorType, Encoder};
 use my_video::{Device, Frame};
 
@@ -396,18 +396,46 @@ pub fn run() -> Result<(), String> {
     {
         let (chat, monitor, stop) = (chat.clone(), monitor.clone(), shutdown.clone());
         let gemini = gemini_client(env::get);
+        let prepared: Mutex<Option<Prepared>> = Mutex::new(None);
         thread::spawn(move || {
-            dailyreport::run(stop.flag(), config::DAILY_REPORT_HOUR, |now| {
-                send_daily_report(
-                    &*chat,
-                    &monitor,
-                    now,
-                    "",
-                    "",
-                    weather_coordinates(env::get),
-                    gemini.as_ref().map(|g| (g, dailyreport::roll())),
-                )
-            })
+            dailyreport::run(
+                stop.flag(),
+                config::DAILY_PREFETCH_HOUR,
+                config::DAILY_PREFETCH_RETRY,
+                config::DAILY_REPORT_HOUR,
+                // without Gemini there is nothing to ask for
+                |now| {
+                    let Some(client) = &gemini else { return true };
+                    match prepare_daily_report(
+                        &monitor,
+                        now,
+                        "",
+                        "",
+                        weather_coordinates(env::get),
+                        (client, dailyreport::roll()),
+                    ) {
+                        Ok(p) => {
+                            *lock(&prepared) = Some(p);
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("daily report: {e}, trying again later");
+                            false
+                        }
+                    }
+                },
+                |now| {
+                    send_daily_report(
+                        &*chat,
+                        &monitor,
+                        now,
+                        "",
+                        "",
+                        weather_coordinates(env::get),
+                        lock(&prepared).take(),
+                    )
+                },
+            )
         });
     }
 
@@ -571,40 +599,46 @@ pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Sends the daily "i'm alive" message with the alarms of the night, from
-/// `NIGHT_START_HOUR` of the previous evening until now. The weather is for
-/// `coordinates`; it is left out if the forecast can't be fetched. `api` is
-/// where the forecast comes from, "" for Open-Meteo. The events of the day
-/// come from the calendar API at `calendar_api`, "" for the parish website;
-/// they are left out if they can't be fetched. On a "ponte" a second message
-/// follows the report.
-///
-/// With `ai` (Gemini and the random number in [0, 1) rolled for the joke) the
-/// message is reworded by the model, with a joke or a pun if the number is
-/// over 0.4; if the model can't be reached the plain message is sent.
-pub fn send_daily_report(
-    chat: &dyn Chat,
+/// What the daily message is made of, and the message itself, plain.
+struct DailyFacts {
+    alarms: Vec<DateTime<Local>>,
+    paused: bool,
+    plain: String,
+}
+
+/// Gathers what the daily message at `now` says: the alarms of the night,
+/// from `NIGHT_START_HOUR` of the previous evening, whether they are paused,
+/// the forecast for `coordinates` (left out if it can't be fetched after
+/// `weather_attempts` tries) and the events of the day (likewise). `api` is
+/// where the forecast comes from, "" for Open-Meteo; `calendar_api` is the
+/// calendar API, "" for the parish website.
+fn daily_facts(
     monitor: &Monitor,
     now: DateTime<Local>,
     api: &str,
     calendar_api: &str,
     (lat, lon): (f64, f64),
-    ai: Option<(&dailyreport::gemini::Client, f64)>,
-) {
+    weather_attempts: u32,
+) -> DailyFacts {
     let pause = if cfg!(test) {
         Duration::ZERO
     } else {
         Duration::from_secs(30)
     };
-    let weather =
-        match dailyreport::fetch_weather_retrying(api, lat, lon, Duration::from_secs(15), 4, pause)
-        {
-            Ok(w) => Some(w),
-            Err(e) => {
-                eprintln!("daily report: {e}");
-                None
-            }
-        };
+    let weather = match dailyreport::fetch_weather_retrying(
+        api,
+        lat,
+        lon,
+        Duration::from_secs(15),
+        weather_attempts,
+        pause,
+    ) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("daily report: {e}");
+            None
+        }
+    };
     let events = dailyreport::fetch_events(calendar_api, now.date_naive(), Duration::from_secs(15))
         .unwrap_or_else(|e| {
             eprintln!("daily report: {e}");
@@ -615,26 +649,90 @@ pub fn send_daily_report(
         .checked_sub_days(Days::new(1))
         .unwrap_or(now.date_naive());
     let night_start = dailyreport::at_hour(yesterday, config::NIGHT_START_HOUR);
-    let plain = dailyreport::compose(
+    let alarms = monitor.alarms_since(night_start);
+    let paused = monitor.paused();
+    let plain = dailyreport::compose(now, &alarms, paused, weather, &events);
+    DailyFacts {
+        alarms,
+        paused,
+        plain,
+    }
+}
+
+/// The daily message as Gemini worded it ahead of the report, and what it
+/// was made from.
+pub struct Prepared {
+    day: NaiveDate,
+    alarms: Vec<DateTime<Local>>,
+    paused: bool,
+    text: String,
+}
+
+/// Asks Gemini (the client and the random number in [0, 1) rolled for the
+/// joke, which is made if it is over 0.4) to word the daily message of the
+/// day of `now`. The other arguments are as for `send_daily_report`. Tried
+/// once: the caller tries again if it fails.
+pub fn prepare_daily_report(
+    monitor: &Monitor,
+    now: DateTime<Local>,
+    api: &str,
+    calendar_api: &str,
+    coordinates: (f64, f64),
+    (client, rolled): (&dailyreport::gemini::Client, f64),
+) -> Result<Prepared, String> {
+    let facts = daily_facts(monitor, now, api, calendar_api, coordinates, 1);
+    let text = dailyreport::compose_ai(
+        client,
         now,
-        &monitor.alarms_since(night_start),
-        monitor.paused(),
-        weather,
-        &events,
-    );
-    let msg = match ai {
-        Some((client, rolled)) => dailyreport::compose_ai(
-            client,
-            now,
-            &plain,
-            dailyreport::wants_joke(rolled),
-            AI_TIMEOUT,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("daily report: {e}, sending the plain message");
-            plain
-        }),
-        None => plain,
+        &facts.plain,
+        dailyreport::wants_joke(rolled),
+        AI_TIMEOUT,
+    )?;
+    Ok(Prepared {
+        day: now.date_naive(),
+        alarms: facts.alarms,
+        paused: facts.paused,
+        text,
+    })
+}
+
+/// Sends the daily "i'm alive" message with the alarms of the night, from
+/// `NIGHT_START_HOUR` of the previous evening until now. The weather is for
+/// `coordinates`; it is left out if the forecast can't be fetched. `api` is
+/// where the forecast comes from, "" for Open-Meteo. The events of the day
+/// come from the calendar API at `calendar_api`, "" for the parish website;
+/// they are left out if they can't be fetched. On a "ponte" a second message
+/// follows the report.
+///
+/// `prepared` is the message Gemini worded earlier. It is sent in place of
+/// the plain one if there is one, it is of today and the alarms and the pause
+/// are still what it was made from (otherwise it would be wrong); with none,
+/// the plain message goes out.
+pub fn send_daily_report(
+    chat: &dyn Chat,
+    monitor: &Monitor,
+    now: DateTime<Local>,
+    api: &str,
+    calendar_api: &str,
+    coordinates: (f64, f64),
+    prepared: Option<Prepared>,
+) {
+    let facts = daily_facts(monitor, now, api, calendar_api, coordinates, 4);
+    let msg = match prepared {
+        Some(p)
+            if p.day == now.date_naive()
+                && p.alarms == facts.alarms
+                && p.paused == facts.paused =>
+        {
+            p.text
+        }
+        Some(_) => {
+            eprintln!(
+                "daily report: the alarms changed since Gemini worded it, sending the plain message"
+            );
+            facts.plain
+        }
+        None => facts.plain,
     };
     if let Err(e) = chat.send_message(&msg) {
         eprintln!("daily report: {e}");
@@ -1107,27 +1205,40 @@ mod tests {
         );
     }
 
+    fn gemini_for(url: &str) -> dailyreport::gemini::Client {
+        dailyreport::gemini::Client::new("secret-key", "models/gemini-x")
+            .unwrap()
+            .with_api(url)
+    }
+
+    const DOWN: &str = "http://127.0.0.1:1";
+
+    fn text_of(rx: &std::sync::mpsc::Receiver<Sent>) -> String {
+        let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a text")
+        };
+        text
+    }
+
     #[test]
-    fn the_daily_report_is_worded_by_gemini() {
+    fn the_daily_report_prepared_by_gemini_is_sent_without_asking_again() {
         let (chat, rx) = fake_chat();
         let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
         let (url, seen) = fake_gemini(
             200,
             r#"{"candidates":[{"content":{"parts":[{"text":"Buongiorno, "},{"text":"all quiet!"}]},"finishReason":"STOP"}]}"#,
         );
-        let ai = dailyreport::gemini::Client::new("secret-key", "models/gemini-x")
-            .unwrap()
-            .with_api(&url);
-        // Tuesday 3 Nov 2026
-        let now = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
-        let down = "http://127.0.0.1:1";
-        send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, 0.9)));
-        let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
-            panic!("not a text")
-        };
-        assert_eq!(text, "Buongiorno, all quiet!");
+        let ai = gemini_for(&url);
+        // Tuesday 3 Nov 2026, asked at 8 and sent at 9
+        let (eight, nine) = (
+            Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap(),
+            Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap(),
+        );
+        let prepared = prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).unwrap();
+        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), Some(prepared));
+        assert_eq!(text_of(&rx), "Buongiorno, all quiet!");
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
+        assert_eq!(seen.len(), 1, "Gemini is asked once, at 8");
         let request = &seen[0];
         assert!(
             request.starts_with("/models/gemini-x:generateContent "),
@@ -1146,20 +1257,15 @@ mod tests {
     #[test]
     fn the_joke_is_made_only_when_the_roll_is_over_0_4() {
         for (rolled, joke) in [(0.0, false), (0.4, false), (0.41, true), (0.99, true)] {
-            let (chat, rx) = fake_chat();
             let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
             let (url, seen) = fake_gemini(
                 200,
                 r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
             );
-            let ai = dailyreport::gemini::Client::new("k", "m")
-                .unwrap()
-                .with_api(&url);
             // the Immacolata
-            let now = Local.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap();
-            let down = "http://127.0.0.1:1";
-            send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, rolled)));
-            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let now = Local.with_ymd_and_hms(2026, 12, 8, 8, 0, 0).unwrap();
+            let ai = gemini_for(&url);
+            prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, rolled)).unwrap();
             let request = seen.lock().unwrap()[0].clone();
             assert_eq!(request.contains("joke or pun"), joke, "{rolled}: {request}");
             assert_eq!(
@@ -1172,31 +1278,71 @@ mod tests {
     }
 
     #[test]
-    fn the_plain_daily_report_goes_out_when_gemini_fails() {
-        let down = "http://127.0.0.1:1";
-        let now = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+    fn a_failed_gemini_request_is_an_error_to_try_again() {
+        let now = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
         let broken = [
             fake_gemini(500, "boom").0,
             fake_gemini(200, "not json").0,
             fake_gemini(200, r#"{"candidates":[]}"#).0,
             fake_gemini(200, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#).0,
-            down.to_owned(),
+            DOWN.to_owned(),
         ];
         for url in broken {
-            let (chat, rx) = fake_chat();
             let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
-            let ai = dailyreport::gemini::Client::new("k", "m")
-                .unwrap()
-                .with_api(&url);
-            send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, 0.9)));
-            let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
-                panic!("not a text")
-            };
+            let ai = gemini_for(&url);
             assert!(
-                text.starts_with("i'm alive, tonight there have been no alarms"),
-                "{url}: {text}"
+                prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).is_err(),
+                "{url}"
             );
         }
+    }
+
+    #[test]
+    fn the_plain_daily_report_goes_out_with_nothing_prepared() {
+        // no key, or Gemini never answered: nothing was prepared
+        let (chat, rx) = fake_chat();
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), None);
+        assert!(text_of(&rx).starts_with("i'm alive, tonight there have been no alarms"));
+    }
+
+    #[test]
+    fn a_prepared_message_that_is_out_of_date_is_not_sent() {
+        let (url, _) = fake_gemini(
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"text":"worded"}]}}]}"#,
+        );
+        let ai = gemini_for(&url);
+        let eight = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
+        let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        let prepare = |m: &Monitor| {
+            prepare_daily_report(m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).unwrap()
+        };
+        let plain = |m: &Monitor, now, p| {
+            let (chat, rx) = fake_chat();
+            send_daily_report(&*chat, m, now, DOWN, DOWN, (0.0, 0.0), Some(p));
+            text_of(&rx)
+        };
+
+        // an alarm between 8 and 9
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let p = prepare(&m);
+        m.alarm(Local.with_ymd_and_hms(2026, 11, 3, 8, 30, 0).unwrap());
+        let text = plain(&m, nine, p);
+        assert!(text.contains("there has been 1 alarm, at 08:30"), "{text}");
+
+        // the alarms were paused in the meantime
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let p = prepare(&m);
+        m.set_paused(true);
+        assert!(plain(&m, nine, p).contains("alarms are paused"));
+
+        // a message of another day
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let p = prepare(&m);
+        let next_day = Local.with_ymd_and_hms(2026, 11, 4, 9, 0, 0).unwrap();
+        assert!(plain(&m, next_day, p).starts_with("i'm alive"));
     }
 
     // ---- the whole path from the camera to the chat, with a scripted camera ----

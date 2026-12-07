@@ -418,20 +418,66 @@ pub fn next_run(now: DateTime<Local>, hour: u32) -> DateTime<Local> {
     }
 }
 
-/// Calls `send` every day at `hour`:00 local time until `stop` is set.
-pub fn run(stop: &AtomicBool, hour: u32, send: impl Fn(DateTime<Local>)) {
-    while !stop.load(Ordering::SeqCst) {
-        let next = next_run(Local::now(), hour);
-        while Local::now() < next {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            // short sleeps: the clock may change while waiting (summer time, a sync)
-            thread::sleep(
-                Duration::from_millis(500).min((next - Local::now()).to_std().unwrap_or_default()),
-            );
+/// Waits until `t`; false if `stop` was set first.
+fn sleep_until(stop: &AtomicBool, t: DateTime<Local>) -> bool {
+    while Local::now() < t {
+        if stop.load(Ordering::SeqCst) {
+            return false;
         }
-        send(next);
+        // short sleeps: the clock may change while waiting (summer time, a sync)
+        thread::sleep(
+            Duration::from_millis(500).min((t - Local::now()).to_std().unwrap_or_default()),
+        );
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+/// When to try again after a failure at `now`, `None` if that is not before
+/// the report at `report`.
+pub fn retry_time(
+    now: DateTime<Local>,
+    retry: Duration,
+    report: DateTime<Local>,
+) -> Option<DateTime<Local>> {
+    let t = now + chrono::TimeDelta::from_std(retry).ok()?;
+    (t < report).then_some(t)
+}
+
+/// Every day, from `prefetch_hour`:00 local time, calls `prefetch` until it
+/// returns true, waiting `retry` after each failure and giving up at the
+/// report; then at `hour`:00 calls `send`. Runs until `stop` is set. If the
+/// program starts after `prefetch_hour`:00 but before the report, the
+/// prefetch starts at once.
+pub fn run(
+    stop: &AtomicBool,
+    prefetch_hour: u32,
+    retry: Duration,
+    hour: u32,
+    mut prefetch: impl FnMut(DateTime<Local>) -> bool,
+    send: impl Fn(DateTime<Local>),
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let report = next_run(Local::now(), hour);
+        if !sleep_until(
+            stop,
+            at_hour(report.date_naive(), prefetch_hour).min(report),
+        ) {
+            return;
+        }
+        loop {
+            let now = Local::now();
+            if now >= report || prefetch(now) {
+                break;
+            }
+            match retry_time(Local::now(), retry, report) {
+                Some(t) if sleep_until(stop, t) => {}
+                _ => break,
+            }
+        }
+        if !sleep_until(stop, report) {
+            return;
+        }
+        send(report);
     }
 }
 
@@ -857,10 +903,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_prefetch_is_tried_again_until_the_report() {
+        let (retry, report) = (Duration::from_secs(600), local(2026, 11, 3, 9, 0));
+        assert_eq!(
+            retry_time(local(2026, 11, 3, 8, 0), retry, report),
+            Some(local(2026, 11, 3, 8, 10))
+        );
+        assert_eq!(
+            retry_time(local(2026, 11, 3, 8, 49), retry, report),
+            Some(local(2026, 11, 3, 8, 59))
+        );
+        assert_eq!(retry_time(local(2026, 11, 3, 8, 50), retry, report), None);
+        assert_eq!(retry_time(local(2026, 11, 3, 8, 55), retry, report), None);
+    }
+
+    #[test]
     fn run_stops_when_asked() {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
-        let t = thread::spawn(move || run(&stop2, 9, |_| panic!("not at 9 o'clock")));
+        let t = thread::spawn(move || {
+            run(
+                &stop2,
+                8,
+                Duration::from_secs(600),
+                9,
+                |_| panic!("not at 8 o'clock"),
+                |_| panic!("not at 9 o'clock"),
+            )
+        });
         thread::sleep(Duration::from_millis(50));
         stop.store(true, Ordering::SeqCst);
         t.join().unwrap();

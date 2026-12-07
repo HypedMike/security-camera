@@ -35,6 +35,14 @@ pub const GIF_STORAGE_LIMIT: u64 = 1 << 30;
 /// The hour (local time, 0-23) the daily "i'm alive" message is sent at.
 pub const DAILY_REPORT_HOUR: u32 = 9;
 
+/// The hour (local time, 0-23) the daily message is asked of Gemini at, so
+/// it is ready at `DAILY_REPORT_HOUR`.
+pub const DAILY_PREFETCH_HOUR: u32 = 8;
+
+/// How long to wait before asking Gemini again when it failed, until
+/// `DAILY_REPORT_HOUR`.
+pub const DAILY_PREFETCH_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// The hour (local time, 0-23) the night starts at: the daily message counts
 /// the alarms since then on the previous evening.
 pub const NIGHT_START_HOUR: u32 = 20;
