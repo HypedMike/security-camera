@@ -966,7 +966,14 @@ mod tests {
         let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
         // Monday 7 Dec 2026: between the weekend and the Immacolata
         let ponte = Local.with_ymd_and_hms(2026, 12, 7, 9, 0, 0).unwrap();
-        send_daily_report(&*chat, &m, ponte, "http://127.0.0.1:1", "http://127.0.0.1:1", (0.0, 0.0));
+        send_daily_report(
+            &*chat,
+            &m,
+            ponte,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            (0.0, 0.0),
+        );
         let Sent::Text(first) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
         };
@@ -978,7 +985,14 @@ mod tests {
 
         // an ordinary day: just the report
         let ordinary = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
-        send_daily_report(&*chat, &m, ordinary, "http://127.0.0.1:1", "http://127.0.0.1:1", (0.0, 0.0));
+        send_daily_report(
+            &*chat,
+            &m,
+            ordinary,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            (0.0, 0.0),
+        );
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
