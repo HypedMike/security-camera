@@ -250,6 +250,59 @@ pub fn fetch_events(api: &str, day: NaiveDate, timeout: Duration) -> Result<Vec<
         .collect())
 }
 
+/// The message sent after the daily report on a "ponte".
+pub const PONTE_MESSAGE: &str = "Oggi è ponte ma Michele lavora, godo";
+
+/// Easter Sunday of `year` (Gregorian calendar, anonymous algorithm).
+fn easter(year: i32) -> Option<NaiveDate> {
+    let (a, b, c) = (year % 19, year / 100, year % 100);
+    let (d, e) = (b / 4, b % 4);
+    let g = (8 * b + 13) / 25;
+    let h = (19 * a + b - d - g + 15) % 30;
+    let (i, k) = (c / 4, c % 4);
+    let l = (32 + 2 * e + 2 * i - h - k) % 7;
+    let m = (a + 11 * h + 19 * l) / 433;
+    let month = (h + l - 7 * m + 90) / 25;
+    let day = (h + l - 7 * m + 33 * month + 19) % 32;
+    NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+}
+
+/// Whether `day` is a public holiday in Italy: the fixed ones and Easter
+/// Monday (Pasquetta). Sundays are not included.
+pub fn is_italian_holiday(day: NaiveDate) -> bool {
+    const FIXED: [(u32, u32); 10] = [
+        (1, 1),   // Capodanno
+        (1, 6),   // Epifania
+        (4, 25),  // Liberazione
+        (5, 1),   // Festa del lavoro
+        (6, 2),   // Festa della Repubblica
+        (8, 15),  // Ferragosto
+        (11, 1),  // Ognissanti
+        (12, 8),  // Immacolata
+        (12, 25), // Natale
+        (12, 26), // Santo Stefano
+    ];
+    FIXED.contains(&(day.month(), day.day()))
+        || easter(day.year()).and_then(|e| e.checked_add_days(Days::new(1))) == Some(day)
+}
+
+/// Whether nobody works on `day` in Italy: a weekend or a holiday.
+fn is_day_off(day: NaiveDate) -> bool {
+    matches!(day.weekday(), Weekday::Sat | Weekday::Sun) || is_italian_holiday(day)
+}
+
+/// Whether `day` is a "ponte": a working day between two days off, such as
+/// the Friday between a Thursday holiday and the weekend.
+pub fn is_ponte(day: NaiveDate) -> bool {
+    if is_day_off(day) {
+        return false;
+    }
+    match (day.pred_opt(), day.succ_opt()) {
+        (Some(before), Some(after)) => is_day_off(before) && is_day_off(after),
+        _ => false,
+    }
+}
+
 /// The local time `hour`:00 on `day`. A clock that skips that hour (the
 /// change to summer time) gives the first moment after it.
 pub fn at_hour(day: NaiveDate, hour: u32) -> DateTime<Local> {
@@ -645,6 +698,32 @@ mod tests {
             assert!(fetch_events(&url, day, TIMEOUT).is_err(), "{status} {body}");
         }
         assert!(fetch_events("http://127.0.0.1:1", day, TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn easter_monday_is_a_holiday() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert!(is_italian_holiday(d(2026, 4, 6)));
+        assert!(is_italian_holiday(d(2027, 3, 29)));
+        assert!(!is_italian_holiday(d(2026, 4, 7)));
+        assert!(is_italian_holiday(d(2026, 12, 8)));
+    }
+
+    #[test]
+    fn a_ponte_is_a_working_day_between_two_days_off() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // Monday before the Tuesday of the Immacolata
+        assert!(is_ponte(d(2026, 12, 7)));
+        // Friday between Thursday 1 Nov 2029 and the weekend
+        assert!(is_ponte(d(2029, 11, 2)));
+        // Friday 25 Apr 2025 is itself a holiday, Monday 2 Jun 2025 too
+        assert!(!is_ponte(d(2025, 4, 25)));
+        // an ordinary day, and the weekend
+        assert!(!is_ponte(d(2026, 11, 3)));
+        assert!(!is_ponte(d(2026, 12, 5)));
+        assert!(!is_ponte(d(2026, 12, 6)));
+        // Friday after the Thursday of Christmas 2025 (Thursday 25, Friday 26 is a holiday)
+        assert!(!is_ponte(d(2025, 12, 26)));
     }
 
     #[test]
