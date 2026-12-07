@@ -567,7 +567,8 @@ pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
 /// `coordinates`; it is left out if the forecast can't be fetched. `api` is
 /// where the forecast comes from, "" for Open-Meteo. The events of the day
 /// come from the calendar API at `calendar_api`, "" for the parish website;
-/// they are left out if they can't be fetched.
+/// they are left out if they can't be fetched. On a "ponte" a second message
+/// follows the report.
 pub fn send_daily_report(
     chat: &dyn Chat,
     monitor: &Monitor,
@@ -608,6 +609,11 @@ pub fn send_daily_report(
         &events,
     );
     if let Err(e) = chat.send_message(&msg) {
+        eprintln!("daily report: {e}");
+    }
+    if dailyreport::is_ponte(now.date_naive())
+        && let Err(e) = chat.send_message(dailyreport::PONTE_MESSAGE)
+    {
         eprintln!("daily report: {e}");
     }
 }
@@ -952,6 +958,43 @@ mod tests {
             *seen.lock().unwrap(),
             Some((Some("45.5".into()), Some("9.2".into())))
         );
+    }
+
+    #[test]
+    fn a_second_message_follows_the_daily_report_on_a_ponte() {
+        let (chat, rx) = fake_chat();
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        // Monday 7 Dec 2026: between the weekend and the Immacolata
+        let ponte = Local.with_ymd_and_hms(2026, 12, 7, 9, 0, 0).unwrap();
+        send_daily_report(
+            &*chat,
+            &m,
+            ponte,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            (0.0, 0.0),
+        );
+        let Sent::Text(first) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a text")
+        };
+        assert!(first.starts_with("i'm alive"), "{first}");
+        let Sent::Text(second) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a text")
+        };
+        assert_eq!(second, "Oggi è ponte ma Michele lavora, godo");
+
+        // an ordinary day: just the report
+        let ordinary = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        send_daily_report(
+            &*chat,
+            &m,
+            ordinary,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            (0.0, 0.0),
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]
