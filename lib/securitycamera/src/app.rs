@@ -395,9 +395,18 @@ pub fn run() -> Result<(), String> {
 
     {
         let (chat, monitor, stop) = (chat.clone(), monitor.clone(), shutdown.clone());
+        let gemini = gemini_client(env::get);
         thread::spawn(move || {
             dailyreport::run(stop.flag(), config::DAILY_REPORT_HOUR, |now| {
-                send_daily_report(&*chat, &monitor, now, "", "", weather_coordinates(env::get))
+                send_daily_report(
+                    &*chat,
+                    &monitor,
+                    now,
+                    "",
+                    "",
+                    weather_coordinates(env::get),
+                    gemini.as_ref().map(|g| (g, dailyreport::roll())),
+                )
             })
         });
     }
@@ -569,6 +578,10 @@ pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, String> {
 /// come from the calendar API at `calendar_api`, "" for the parish website;
 /// they are left out if they can't be fetched. On a "ponte" a second message
 /// follows the report.
+///
+/// With `ai` (Gemini and the random number in [0, 1) rolled for the joke) the
+/// message is reworded by the model, with a joke or a pun if the number is
+/// over 0.4; if the model can't be reached the plain message is sent.
 pub fn send_daily_report(
     chat: &dyn Chat,
     monitor: &Monitor,
@@ -576,6 +589,7 @@ pub fn send_daily_report(
     api: &str,
     calendar_api: &str,
     (lat, lon): (f64, f64),
+    ai: Option<(&dailyreport::gemini::Client, f64)>,
 ) {
     let pause = if cfg!(test) {
         Duration::ZERO
@@ -601,13 +615,27 @@ pub fn send_daily_report(
         .checked_sub_days(Days::new(1))
         .unwrap_or(now.date_naive());
     let night_start = dailyreport::at_hour(yesterday, config::NIGHT_START_HOUR);
-    let msg = dailyreport::compose(
+    let plain = dailyreport::compose(
         now,
         &monitor.alarms_since(night_start),
         monitor.paused(),
         weather,
         &events,
     );
+    let msg = match ai {
+        Some((client, rolled)) => dailyreport::compose_ai(
+            client,
+            now,
+            &plain,
+            dailyreport::wants_joke(rolled),
+            AI_TIMEOUT,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("daily report: {e}, sending the plain message");
+            plain
+        }),
+        None => plain,
+    };
     if let Err(e) = chat.send_message(&msg) {
         eprintln!("daily report: {e}");
     }
@@ -616,6 +644,25 @@ pub fn send_daily_report(
     {
         eprintln!("daily report: {e}");
     }
+}
+
+/// How long Gemini has to answer.
+const AI_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The Gemini client for GEMINI_API_KEY and GEMINI_MODEL (read with `get`),
+/// `None` if they are not both set: the daily message is then not reworded.
+/// The two are read from the environment or `.env` only: unlike the Telegram
+/// ones they are never asked for, and nothing sent through Telegram or the
+/// mini app can show or change them.
+pub fn gemini_client(get: impl Fn(&str) -> String) -> Option<dailyreport::gemini::Client> {
+    let (key, model) = (get("GEMINI_API_KEY"), get("GEMINI_MODEL"));
+    let client = dailyreport::gemini::Client::new(&key, &model);
+    if client.is_none() && !(key.trim().is_empty() && model.trim().is_empty()) {
+        eprintln!(
+            "daily report: GEMINI_API_KEY and GEMINI_MODEL must both be set to use Gemini, the message is not reworded"
+        );
+    }
+    client
 }
 
 /// The coordinates in WEATHER_LATITUDE and WEATHER_LONGITUDE (read with
@@ -936,6 +983,7 @@ mod tests {
             &format!("http://{api}"),
             &format!("http://{calendar}"),
             (45.5, 9.2),
+            None,
         );
         let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -973,6 +1021,7 @@ mod tests {
             "http://127.0.0.1:1",
             "http://127.0.0.1:1",
             (0.0, 0.0),
+            None,
         );
         let Sent::Text(first) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -992,6 +1041,7 @@ mod tests {
             "http://127.0.0.1:1",
             "http://127.0.0.1:1",
             (0.0, 0.0),
+            None,
         );
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -1008,6 +1058,7 @@ mod tests {
             "http://127.0.0.1:1",
             "http://127.0.0.1:1",
             (0.0, 0.0),
+            None,
         );
         let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -1016,6 +1067,136 @@ mod tests {
             text,
             "i'm alive, tonight there have been no alarms or movement. I cannot find information about the weather today, look out of the window and touch grass to find out."
         );
+    }
+
+    /// A fake Gemini that answers `body` and keeps the path and body of the
+    /// requests it got.
+    fn fake_gemini(status: u16, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen: Arc<Mutex<Vec<String>>> = Default::default();
+        let s = seen.clone();
+        let api = httpd::spawn(
+            "127.0.0.1:0",
+            64 * 1024,
+            Arc::new(move |r: &Request| {
+                s.lock()
+                    .unwrap()
+                    .push(format!("{} {}", r.path, String::from_utf8_lossy(&r.body)));
+                Response::new(status, "application/json", body)
+            }),
+        )
+        .unwrap();
+        (format!("http://{api}"), seen)
+    }
+
+    #[test]
+    fn gemini_needs_both_the_key_and_the_model_from_the_environment() {
+        let get = |k: &str, m: &str| {
+            let (k, m) = (k.to_owned(), m.to_owned());
+            move |name: &str| match name {
+                "GEMINI_API_KEY" => k.clone(),
+                "GEMINI_MODEL" => m.clone(),
+                _ => String::new(),
+            }
+        };
+        assert!(gemini_client(get("key", "gemini-x")).is_some());
+        assert!(gemini_client(get("key", "")).is_none());
+        assert!(gemini_client(get("", "gemini-x")).is_none());
+        assert!(gemini_client(get("", "")).is_none());
+        assert!(
+            !format!("{:?}", gemini_client(get("secret-key", "m")).unwrap()).contains("secret-key")
+        );
+    }
+
+    #[test]
+    fn the_daily_report_is_worded_by_gemini() {
+        let (chat, rx) = fake_chat();
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let (url, seen) = fake_gemini(
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"text":"Buongiorno, "},{"text":"all quiet!"}]},"finishReason":"STOP"}]}"#,
+        );
+        let ai = dailyreport::gemini::Client::new("secret-key", "models/gemini-x")
+            .unwrap()
+            .with_api(&url);
+        // Tuesday 3 Nov 2026
+        let now = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        let down = "http://127.0.0.1:1";
+        send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, 0.9)));
+        let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("not a text")
+        };
+        assert_eq!(text, "Buongiorno, all quiet!");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let request = &seen[0];
+        assert!(
+            request.starts_with("/models/gemini-x:generateContent "),
+            "{request}"
+        );
+        assert!(request.contains("Tuesday 3 November 2026"), "{request}");
+        assert!(request.contains("working day"), "{request}");
+        assert!(
+            request.contains("i'm alive, tonight there have been no alarms"),
+            "{request}"
+        );
+        assert!(request.contains("joke or pun"), "{request}");
+        assert!(!request.contains("secret-key"), "the key is in the body");
+    }
+
+    #[test]
+    fn the_joke_is_made_only_when_the_roll_is_over_0_4() {
+        for (rolled, joke) in [(0.0, false), (0.4, false), (0.41, true), (0.99, true)] {
+            let (chat, rx) = fake_chat();
+            let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+            let (url, seen) = fake_gemini(
+                200,
+                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+            );
+            let ai = dailyreport::gemini::Client::new("k", "m")
+                .unwrap()
+                .with_api(&url);
+            // the Immacolata
+            let now = Local.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap();
+            let down = "http://127.0.0.1:1";
+            send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, rolled)));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let request = seen.lock().unwrap()[0].clone();
+            assert_eq!(request.contains("joke or pun"), joke, "{rolled}: {request}");
+            assert_eq!(
+                request.contains("Do not make jokes"),
+                !joke,
+                "{rolled}: {request}"
+            );
+            assert!(request.contains("Immacolata Concezione"), "{request}");
+        }
+    }
+
+    #[test]
+    fn the_plain_daily_report_goes_out_when_gemini_fails() {
+        let down = "http://127.0.0.1:1";
+        let now = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        let broken = [
+            fake_gemini(500, "boom").0,
+            fake_gemini(200, "not json").0,
+            fake_gemini(200, r#"{"candidates":[]}"#).0,
+            fake_gemini(200, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#).0,
+            down.to_owned(),
+        ];
+        for url in broken {
+            let (chat, rx) = fake_chat();
+            let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+            let ai = dailyreport::gemini::Client::new("k", "m")
+                .unwrap()
+                .with_api(&url);
+            send_daily_report(&*chat, &m, now, down, down, (0.0, 0.0), Some((&ai, 0.9)));
+            let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("not a text")
+            };
+            assert!(
+                text.starts_with("i'm alive, tonight there have been no alarms"),
+                "{url}: {text}"
+            );
+        }
     }
 
     // ---- the whole path from the camera to the chat, with a scripted camera ----

@@ -2,7 +2,11 @@
 //! night, a weather based suggestion and the events of the day from the
 //! parish calendar.
 
+pub mod gemini;
+
+use std::collections::hash_map::RandomState;
 use std::fmt::Write;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -250,6 +254,76 @@ pub fn fetch_events(api: &str, day: NaiveDate, timeout: Duration) -> Result<Vec<
         .collect())
 }
 
+/// A joke or a pun is made when the number rolled (0 to 1) is over this, so
+/// about 6 days in 10.
+pub const NO_JOKE_UP_TO: f64 = 0.4;
+
+/// A random number in [0, 1).
+pub fn roll() -> f64 {
+    let bits = RandomState::new().build_hasher().finish();
+    (bits >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Whether the message gets a joke or a pun, given the number `rolled`.
+pub fn wants_joke(rolled: f64) -> bool {
+    rolled > NO_JOKE_UP_TO
+}
+
+/// What Gemini is told about its job, whatever the day.
+pub const AI_SYSTEM: &str = "You write the good morning message that a home security camera bot sends on Telegram to its owner every day at 9:00. \
+Write in English, in a casual, friendly voice, as plain text: no markdown and no more than two emojis. \
+Be brief: a few short sentences, plus the list of events if there are any. \
+Use only the facts you are given. Never invent alarms, times, temperatures, events or holidays, and keep the titles, times and places of the events as they are written. \
+Never leave out the alarms of the night (or that there were none), that the alarms are paused if they are, the weather and what to do about it, and the events of the day.";
+
+/// The prompt that asks Gemini to elaborate `base`, the plain message
+/// `compose` made, for the day of `now`. With `joke` the message gets a joke
+/// or a pun, otherwise it has none.
+pub fn ai_prompt(now: DateTime<Local>, base: &str, joke: bool) -> String {
+    let day = now.date_naive();
+    let mut p = format!(
+        "Today is {} {}.\n",
+        now.format("%A"),
+        now.format("%-d %B %Y")
+    );
+    match public_holiday(day) {
+        Some(name) => {
+            let _ = writeln!(p, "It is a public holiday in Italy: {name}.");
+        }
+        None if matches!(day.weekday(), Weekday::Sat | Weekday::Sun) => {
+            p.push_str("It is the weekend.\n");
+        }
+        None => p.push_str("It is a working day.\n"),
+    }
+    if is_ponte(day) {
+        p.push_str(
+            "It is a \"ponte\": a working day between two days off, so many people took the day off.\n",
+        );
+    }
+    p.push_str(if joke {
+        "Include one short, harmless joke or pun, ideally about the day, the weather, the holiday or one of the events.\n"
+    } else {
+        "Do not make jokes or puns this time.\n"
+    });
+    let _ = write!(
+        p,
+        "\nThis is the plain message. Rewrite it in your own words, keeping all of its information:\n\n{base}"
+    );
+    p
+}
+
+/// Asks Gemini to word the daily message: `base` is the plain message and
+/// `joke` says whether to make a joke. Fails if the answer can't be had.
+pub fn compose_ai(
+    client: &gemini::Client,
+    now: DateTime<Local>,
+    base: &str,
+    joke: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    client.generate(AI_SYSTEM, &ai_prompt(now, base, joke), timeout)
+}
+
 /// The message sent after the daily report on a "ponte".
 pub const PONTE_MESSAGE: &str = "Oggi è ponte ma Michele lavora, godo";
 
@@ -267,23 +341,36 @@ fn easter(year: i32) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, month as u32, day as u32)
 }
 
+/// The name of the public holiday `day` is in Italy, if it is one: the fixed
+/// ones and Easter Monday (Pasquetta). Sundays are not holidays here, so
+/// Easter Sunday is not included.
+fn public_holiday(day: NaiveDate) -> Option<&'static str> {
+    const FIXED: [(u32, u32, &str); 10] = [
+        (1, 1, "Capodanno"),
+        (1, 6, "Epifania"),
+        (4, 25, "Festa della Liberazione"),
+        (5, 1, "Festa del Lavoro"),
+        (6, 2, "Festa della Repubblica"),
+        (8, 15, "Ferragosto"),
+        (11, 1, "Ognissanti"),
+        (12, 8, "Immacolata Concezione"),
+        (12, 25, "Natale"),
+        (12, 26, "Santo Stefano"),
+    ];
+    if let Some(&(_, _, name)) = FIXED
+        .iter()
+        .find(|&&(m, d, _)| (m, d) == (day.month(), day.day()))
+    {
+        return Some(name);
+    }
+    (easter(day.year()).and_then(|e| e.checked_add_days(Days::new(1))) == Some(day))
+        .then_some("Pasquetta (Easter Monday)")
+}
+
 /// Whether `day` is a public holiday in Italy: the fixed ones and Easter
 /// Monday (Pasquetta). Sundays are not included.
 pub fn is_italian_holiday(day: NaiveDate) -> bool {
-    const FIXED: [(u32, u32); 10] = [
-        (1, 1),   // Capodanno
-        (1, 6),   // Epifania
-        (4, 25),  // Liberazione
-        (5, 1),   // Festa del lavoro
-        (6, 2),   // Festa della Repubblica
-        (8, 15),  // Ferragosto
-        (11, 1),  // Ognissanti
-        (12, 8),  // Immacolata
-        (12, 25), // Natale
-        (12, 26), // Santo Stefano
-    ];
-    FIXED.contains(&(day.month(), day.day()))
-        || easter(day.year()).and_then(|e| e.checked_add_days(Days::new(1))) == Some(day)
+    public_holiday(day).is_some()
 }
 
 /// Whether nobody works on `day` in Italy: a weekend or a holiday.
@@ -698,6 +785,36 @@ mod tests {
             assert!(fetch_events(&url, day, TIMEOUT).is_err(), "{status} {body}");
         }
         assert!(fetch_events("http://127.0.0.1:1", day, TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn the_joke_needs_a_roll_over_0_4() {
+        assert!(!wants_joke(0.0) && !wants_joke(0.4));
+        assert!(wants_joke(0.41) && wants_joke(0.999));
+        for _ in 0..100 {
+            assert!((0.0..1.0).contains(&roll()));
+        }
+    }
+
+    #[test]
+    fn the_prompt_tells_the_day_and_the_holiday() {
+        let at = |y, mo, d| local(y, mo, d, 9, 0);
+        // Christmas, a Friday
+        let p = ai_prompt(at(2026, 12, 25), "BASE", true);
+        assert!(p.contains("Friday 25 December 2026"), "{p}");
+        assert!(p.contains("public holiday in Italy: Natale"), "{p}");
+        assert!(p.contains("joke or pun") && p.ends_with("BASE"), "{p}");
+        // Easter Monday 2027 is 29 March
+        assert!(ai_prompt(at(2027, 3, 29), "", false).contains("Pasquetta"));
+        assert!(ai_prompt(at(2026, 11, 7), "", false).contains("weekend"));
+        let p = ai_prompt(at(2026, 11, 3), "", false);
+        assert!(
+            p.contains("working day") && p.contains("Do not make jokes"),
+            "{p}"
+        );
+        assert!(!p.contains("ponte"), "{p}");
+        // Monday 7 Dec 2026 is a ponte
+        assert!(ai_prompt(at(2026, 12, 7), "", false).contains("ponte"));
     }
 
     #[test]
