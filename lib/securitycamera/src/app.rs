@@ -321,6 +321,8 @@ pub fn run() -> Result<(), String> {
         bot.add_reaction_listener(move |r| alarms::on_reaction(&alarms, r));
     }
     let state = Arc::new(State::default());
+    // the language of the daily message: from .env, /language changes it
+    let language = Arc::new(Mutex::new(message_language(env::get)));
     Commands::new(
         chat.clone(),
         monitor.clone(),
@@ -332,9 +334,11 @@ pub fn run() -> Result<(), String> {
         &mini_app_url,
         Paths {
             settings_file: config::SETTINGS_FILE.into(),
+            env_file: config::ENV_FILE.into(),
             update_script: config::UPDATE_SCRIPT.into(),
             update_timeout: config::UPDATE_TIMEOUT,
         },
+        language.clone(),
         shutdown.clone(),
         state.clone(),
     )
@@ -395,6 +399,7 @@ pub fn run() -> Result<(), String> {
 
     {
         let (chat, monitor, stop) = (chat.clone(), monitor.clone(), shutdown.clone());
+        let language = language.clone();
         let gemini = gemini_client(env::get);
         let prepared: Mutex<Option<Prepared>> = Mutex::new(None);
         thread::spawn(move || {
@@ -413,6 +418,7 @@ pub fn run() -> Result<(), String> {
                         "",
                         weather_coordinates(env::get),
                         (client, dailyreport::roll()),
+                        *lock(&language),
                     ) {
                         Ok(p) => {
                             *lock(&prepared) = Some(p);
@@ -433,6 +439,7 @@ pub fn run() -> Result<(), String> {
                         "",
                         weather_coordinates(env::get),
                         lock(&prepared).take(),
+                        *lock(&language),
                     )
                 },
             )
@@ -665,6 +672,7 @@ pub struct Prepared {
     day: NaiveDate,
     alarms: Vec<DateTime<Local>>,
     paused: bool,
+    language: dailyreport::Language,
     text: String,
 }
 
@@ -679,6 +687,7 @@ pub fn prepare_daily_report(
     calendar_api: &str,
     coordinates: (f64, f64),
     (client, rolled): (&dailyreport::gemini::Client, f64),
+    language: dailyreport::Language,
 ) -> Result<Prepared, String> {
     let facts = daily_facts(monitor, now, api, calendar_api, coordinates, 1);
     let text = dailyreport::compose_ai(
@@ -686,12 +695,14 @@ pub fn prepare_daily_report(
         now,
         &facts.plain,
         dailyreport::wants_joke(rolled),
+        language,
         AI_TIMEOUT,
     )?;
     Ok(Prepared {
         day: now.date_naive(),
         alarms: facts.alarms,
         paused: facts.paused,
+        language,
         text,
     })
 }
@@ -706,8 +717,10 @@ pub fn prepare_daily_report(
 ///
 /// `prepared` is the message Gemini worded earlier. It is sent in place of
 /// the plain one if there is one, it is of today and the alarms and the pause
-/// are still what it was made from (otherwise it would be wrong); with none,
-/// the plain message goes out.
+/// are still what it was made from and it is in `language` (otherwise it
+/// would be wrong or in the wrong language); with none, the plain message
+/// goes out.
+#[allow(clippy::too_many_arguments)]
 pub fn send_daily_report(
     chat: &dyn Chat,
     monitor: &Monitor,
@@ -716,19 +729,21 @@ pub fn send_daily_report(
     calendar_api: &str,
     coordinates: (f64, f64),
     prepared: Option<Prepared>,
+    language: dailyreport::Language,
 ) {
     let facts = daily_facts(monitor, now, api, calendar_api, coordinates, 4);
     let msg = match prepared {
         Some(p)
             if p.day == now.date_naive()
                 && p.alarms == facts.alarms
-                && p.paused == facts.paused =>
+                && p.paused == facts.paused
+                && p.language == language =>
         {
             p.text
         }
         Some(_) => {
             eprintln!(
-                "daily report: the alarms changed since Gemini worded it, sending the plain message"
+                "daily report: the alarms or the language changed since Gemini worded it, sending the plain message"
             );
             facts.plain
         }
@@ -742,6 +757,19 @@ pub fn send_daily_report(
     {
         eprintln!("daily report: {e}");
     }
+}
+
+/// The language in MESSAGE_LANGUAGE (read with `get`): "en" or "it", English
+/// if it is unset or not one of them.
+pub fn message_language(get: impl Fn(&str) -> String) -> dailyreport::Language {
+    let value = get("MESSAGE_LANGUAGE");
+    if value.trim().is_empty() {
+        return dailyreport::Language::default();
+    }
+    dailyreport::Language::parse(&value).unwrap_or_else(|| {
+        eprintln!("daily report: MESSAGE_LANGUAGE {value:?} is not en or it, using English");
+        dailyreport::Language::default()
+    })
 }
 
 /// How long Gemini has to answer.
@@ -1082,6 +1110,7 @@ mod tests {
             &format!("http://{calendar}"),
             (45.5, 9.2),
             None,
+            EN,
         );
         let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -1120,6 +1149,7 @@ mod tests {
             "http://127.0.0.1:1",
             (0.0, 0.0),
             None,
+            EN,
         );
         let Sent::Text(first) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -1140,6 +1170,7 @@ mod tests {
             "http://127.0.0.1:1",
             (0.0, 0.0),
             None,
+            EN,
         );
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -1157,6 +1188,7 @@ mod tests {
             "http://127.0.0.1:1",
             (0.0, 0.0),
             None,
+            EN,
         );
         let Sent::Text(text) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("not a text")
@@ -1211,6 +1243,8 @@ mod tests {
             .with_api(url)
     }
 
+    const EN: dailyreport::Language = dailyreport::Language::English;
+
     const DOWN: &str = "http://127.0.0.1:1";
 
     fn text_of(rx: &std::sync::mpsc::Receiver<Sent>) -> String {
@@ -1234,8 +1268,9 @@ mod tests {
             Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap(),
             Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap(),
         );
-        let prepared = prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).unwrap();
-        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), Some(prepared));
+        let prepared =
+            prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).unwrap();
+        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), Some(prepared), EN);
         assert_eq!(text_of(&rx), "Buongiorno, all quiet!");
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "Gemini is asked once, at 8");
@@ -1265,7 +1300,7 @@ mod tests {
             // the Immacolata
             let now = Local.with_ymd_and_hms(2026, 12, 8, 8, 0, 0).unwrap();
             let ai = gemini_for(&url);
-            prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, rolled)).unwrap();
+            prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, rolled), EN).unwrap();
             let request = seen.lock().unwrap()[0].clone();
             assert_eq!(request.contains("joke or pun"), joke, "{rolled}: {request}");
             assert_eq!(
@@ -1291,7 +1326,7 @@ mod tests {
             let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
             let ai = gemini_for(&url);
             assert!(
-                prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).is_err(),
+                prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).is_err(),
                 "{url}"
             );
         }
@@ -1303,8 +1338,35 @@ mod tests {
         let (chat, rx) = fake_chat();
         let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
         let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
-        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), None);
+        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), None, EN);
         assert!(text_of(&rx).starts_with("i'm alive, tonight there have been no alarms"));
+    }
+
+    #[test]
+    fn the_language_is_read_from_the_environment_and_told_to_gemini() {
+        use dailyreport::Language::{English, Italian};
+        let get = |v: &'static str| move |_: &str| v.to_owned();
+        assert_eq!(message_language(get("it")), Italian);
+        assert_eq!(message_language(get("English")), English);
+        assert_eq!(message_language(get("")), English);
+        assert_eq!(message_language(get("klingon")), English);
+
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let (url, seen) = fake_gemini(
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"text":"ciao"}]}}]}"#,
+        );
+        let ai = gemini_for(&url);
+        let eight = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
+        let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        let p =
+            prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), Italian).unwrap();
+        assert!(seen.lock().unwrap()[0].contains("Write in Italian,"));
+
+        // /language changed it after the request: the message is in the old one
+        let (chat, rx) = fake_chat();
+        send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), Some(p), English);
+        assert!(text_of(&rx).starts_with("i'm alive"));
     }
 
     #[test]
@@ -1317,11 +1379,11 @@ mod tests {
         let eight = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
         let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
         let prepare = |m: &Monitor| {
-            prepare_daily_report(m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9)).unwrap()
+            prepare_daily_report(m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).unwrap()
         };
         let plain = |m: &Monitor, now, p| {
             let (chat, rx) = fake_chat();
-            send_daily_report(&*chat, m, now, DOWN, DOWN, (0.0, 0.0), Some(p));
+            send_daily_report(&*chat, m, now, DOWN, DOWN, (0.0, 0.0), Some(p), EN);
             text_of(&rx)
         };
 

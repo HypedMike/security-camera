@@ -269,12 +269,56 @@ pub fn wants_joke(rolled: f64) -> bool {
     rolled > NO_JOKE_UP_TO
 }
 
-/// What Gemini is told about its job, whatever the day.
-pub const AI_SYSTEM: &str = "You write the good morning message that a home security camera bot sends on Telegram to its owner every day at 9:00. \
-Write in English, in a casual, friendly voice, as plain text: no markdown and no more than two emojis. \
+/// The language Gemini words the daily message in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    English,
+    Italian,
+}
+
+impl Language {
+    pub const ALL: [Language; 2] = [Language::English, Language::Italian];
+
+    /// The language called `name`: its code ("en", "it") or its name in
+    /// English or in the language itself, in any case.
+    pub fn parse(name: &str) -> Option<Language> {
+        match name.trim().to_lowercase().as_str() {
+            "en" | "eng" | "english" | "inglese" => Some(Language::English),
+            "it" | "ita" | "italian" | "italiano" => Some(Language::Italian),
+            _ => None,
+        }
+    }
+
+    /// The two letter code, as it is written in `.env`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::English => "en",
+            Language::Italian => "it",
+        }
+    }
+
+    /// The name of the language in English.
+    pub fn name(self) -> &'static str {
+        match self {
+            Language::English => "English",
+            Language::Italian => "Italian",
+        }
+    }
+}
+
+/// What Gemini is told about its job, whatever the day, to write in
+/// `language`.
+pub fn ai_system(language: Language) -> String {
+    format!(
+        "You write the good morning message that a home security camera bot sends on Telegram to its owner every day at 9:00. \
+Write in {}, in a casual, friendly voice, as plain text: no markdown and no more than two emojis. \
 Be brief: a few short sentences, plus the list of events if there are any. \
 Use only the facts you are given. Never invent alarms, times, temperatures, events or holidays, and keep the titles, times and places of the events as they are written. \
-Never leave out the alarms of the night (or that there were none), that the alarms are paused if they are, the weather and what to do about it, and the events of the day.";
+Never leave out the alarms of the night (or that there were none), that the alarms are paused if they are, the weather and what to do about it, and the events of the day.",
+        language.name()
+    )
+}
 
 /// The prompt that asks Gemini to elaborate `base`, the plain message
 /// `compose` made, for the day of `now`. With `joke` the message gets a joke
@@ -312,16 +356,17 @@ pub fn ai_prompt(now: DateTime<Local>, base: &str, joke: bool) -> String {
     p
 }
 
-/// Asks Gemini to word the daily message: `base` is the plain message and
-/// `joke` says whether to make a joke. Fails if the answer can't be had.
+/// Asks Gemini to word the daily message in `language`: `base` is the plain
+/// message and `joke` says whether to make a joke. Fails if the answer can't be had.
 pub fn compose_ai(
     client: &gemini::Client,
     now: DateTime<Local>,
     base: &str,
     joke: bool,
+    language: Language,
     timeout: Duration,
 ) -> Result<String, String> {
-    client.generate(AI_SYSTEM, &ai_prompt(now, base, joke), timeout)
+    client.generate(&ai_system(language), &ai_prompt(now, base, joke), timeout)
 }
 
 /// The message sent after the daily report on a "ponte".
@@ -831,6 +876,24 @@ mod tests {
             assert!(fetch_events(&url, day, TIMEOUT).is_err(), "{status} {body}");
         }
         assert!(fetch_events("http://127.0.0.1:1", day, TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn languages_are_found_by_code_and_name() {
+        for (name, want) in [
+            ("en", Some(Language::English)),
+            (" English ", Some(Language::English)),
+            ("IT", Some(Language::Italian)),
+            ("italiano", Some(Language::Italian)),
+            ("fr", None),
+            ("", None),
+        ] {
+            assert_eq!(Language::parse(name), want, "{name:?}");
+        }
+        for l in Language::ALL {
+            assert_eq!(Language::parse(l.code()), Some(l));
+            assert!(ai_system(l).contains(&format!("Write in {},", l.name())));
+        }
     }
 
     #[test]

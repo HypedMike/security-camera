@@ -10,6 +10,7 @@
 //! /alarms  lists the latest alarms and whether their GIF is recorded and sent (/queue is the old name)
 //! /hd <code>   sends the GIF of the alarm with that code, like a reaction to the alarm message
 //! /app     opens the mini app with the live view and the motion graph
+//! /language [code]  shows the language of the daily message, or changes it (and saves it)
 //! /update  pulls, rebuilds and restarts the program
 //! ```
 
@@ -18,14 +19,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use dailyreport::Language;
 use gif::store::{Error as StoreError, Store};
 
 use crate::alarms::Alarms;
 use crate::config::Live;
 use crate::edit_config::{self, Settings};
+use crate::env;
 use crate::monitor::Monitor;
 use crate::stream::Stream;
 use crate::telegram::{Bot, Chat, Message};
+use crate::util::lock;
 use crate::{sysinfo, update};
 
 /// How many alarms /alarms lists.
@@ -90,8 +94,12 @@ pub struct Commands {
     /// The public address of the mini app, "" if it is off.
     pub mini_app_url: String,
     pub settings_file: String,
+    /// The file the language chosen with /language is saved in.
+    pub env_file: String,
     pub update_script: String,
     pub update_timeout: Duration,
+    /// The language of the daily message, shared with the report.
+    pub language: Arc<Mutex<Language>>,
     /// Stopping the stream is how /update makes main restart.
     pub shutdown: Arc<Shutdown>,
     pub state: Arc<State>,
@@ -101,6 +109,7 @@ pub struct Commands {
 /// What [`Commands::new`] needs besides the parts of the program.
 pub struct Paths {
     pub settings_file: String,
+    pub env_file: String,
     pub update_script: String,
     pub update_timeout: Duration,
 }
@@ -117,6 +126,7 @@ impl Commands {
         alarms: Arc<Alarms>,
         mini_app_url: &str,
         paths: Paths,
+        language: Arc<Mutex<Language>>,
         shutdown: Arc<Shutdown>,
         state: Arc<State>,
     ) -> Arc<Commands> {
@@ -130,6 +140,8 @@ impl Commands {
             alarms,
             mini_app_url: mini_app_url.to_owned(),
             settings_file: paths.settings_file,
+            env_file: paths.env_file,
+            language,
             update_script: paths.update_script,
             update_timeout: paths.update_timeout,
             shutdown,
@@ -185,6 +197,7 @@ impl Commands {
             "hd" => self.hd(&m.args()),
             "app" => self.app(),
             "update" => self.update(),
+            "language" => self.language(&m.args()),
             _ => {}
         }
     }
@@ -228,6 +241,49 @@ impl Commands {
             ),
             Err(e) => self.reply("reset_config", format!("Not reset: {e}")),
         }
+    }
+
+    /// Shows the language of the daily message, or changes it and saves it in
+    /// `.env`, where it starts from at the next start.
+    fn language(self: &Arc<Self>, args: &[&str]) {
+        let current = *lock(&self.language);
+        let options = Language::ALL
+            .iter()
+            .map(|l| format!("{} ({})", l.code(), l.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let Some(&name) = args.first() else {
+            return self.reply(
+                "language",
+                format!(
+                    "The daily message is in {}. Send /language <code> to change it: {options}.",
+                    current.name()
+                ),
+            );
+        };
+        let Some(chosen) = Language::parse(name) else {
+            return self.reply(
+                "language",
+                format!("Unknown language {name:?}, use one of: {options}."),
+            );
+        };
+        *lock(&self.language) = chosen;
+        let saved = env::save(&self.env_file, "MESSAGE_LANGUAGE", chosen.code());
+        env::set("MESSAGE_LANGUAGE", chosen.code());
+        self.reply(
+            "language",
+            match saved {
+                Ok(()) => format!(
+                    "The daily message will be in {}, saved in {}.",
+                    chosen.name(),
+                    self.env_file
+                ),
+                Err(e) => format!(
+                    "The daily message will be in {}, but it is not saved: it will be lost at the next restart ({e}).",
+                    chosen.name()
+                ),
+            },
+        );
     }
 
     fn hd(self: &Arc<Self>, args: &[&str]) {
@@ -365,9 +421,11 @@ mod tests {
             mini_app,
             Paths {
                 settings_file: dir.join("settings.json").to_string_lossy().into_owned(),
+                env_file: dir.join(".env").to_string_lossy().into_owned(),
                 update_script: "/no/such/script".into(),
                 update_timeout: Duration::from_secs(60),
             },
+            Arc::new(Mutex::new(Language::English)),
             Arc::new(Shutdown::new()),
             Arc::new(State::default()),
         );
@@ -538,6 +596,39 @@ mod tests {
         let f = fixture(false, "");
         f.say("/hd abc123");
         assert_eq!(f.reply(), "The alarm GIFs are not being saved.");
+    }
+
+    #[test]
+    fn language_shows_changes_and_saves_the_language() {
+        let f = fixture(false, "");
+        f.say("/language");
+        let shown = f.reply();
+        assert!(
+            shown.contains("in English") && shown.contains("it (Italian)"),
+            "{shown}"
+        );
+
+        f.say("/language IT");
+        let said = f.reply();
+        assert!(
+            said.contains("in Italian") && said.contains("saved"),
+            "{said}"
+        );
+        assert_eq!(*lock(&f.cmds.language), Language::Italian);
+        let saved = std::fs::read_to_string(f.dir.join(".env")).unwrap();
+        assert_eq!(saved, "MESSAGE_LANGUAGE=it\n");
+
+        f.say("/language klingon");
+        assert!(f.reply().contains("Unknown language"));
+        assert_eq!(*lock(&f.cmds.language), Language::Italian);
+
+        f.say("/language english");
+        f.reply();
+        assert_eq!(*lock(&f.cmds.language), Language::English);
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join(".env")).unwrap(),
+            "MESSAGE_LANGUAGE=en\n"
+        );
     }
 
     #[test]
