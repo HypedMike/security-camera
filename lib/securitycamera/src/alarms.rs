@@ -18,7 +18,7 @@ use my_video::Frame;
 
 use crate::clips::{ClipRecorder, Recorded};
 use crate::config::{self, Values};
-use crate::recognize::{self, Recognize};
+use crate::recognize::{self, Recognition};
 use crate::telegram::{Chat, Reaction};
 use crate::util::lock;
 use crate::waveform::{self, Trace};
@@ -121,7 +121,7 @@ pub struct Alarms {
     pub gifs: Option<Arc<Store>>,
     /// Finds the objects in the clip of an alarm. Without it the message
     /// stays as it is.
-    pub recognizer: Option<Arc<dyn Recognize>>,
+    pub recognizer: Option<Arc<Recognition>>,
 }
 
 /// The id of an alarm message once the attempt to send it is over: `None`
@@ -224,7 +224,7 @@ pub fn start_alarm(
             if let Some(r) = &alarms.recognizer {
                 let frames = recognize::pick(&recorded.frames, config::RECOGNITION_FRAMES);
                 let (alarms, r) = (alarms.clone(), r.clone());
-                thread::spawn(move || tell_what_is_seen(&alarms, &*r, &frames, &text, &posted));
+                thread::spawn(move || tell_what_is_seen(&alarms, &r, &frames, &text, &posted));
             }
             let result = match (&code, &alarms.gifs) {
                 (Err(e), _) => Err(e.clone()),
@@ -256,26 +256,29 @@ pub fn start_alarm(
 const POST_WAIT: Duration = Duration::from_secs(120);
 
 /// Looks for objects in `frames` and adds what it found to the alarm message,
-/// whose text is `text`, once it is sent.
+/// whose text is `text`, once it is sent. If they could not be looked for
+/// (no model, say), the message says that instead.
 fn tell_what_is_seen(
     alarms: &Alarms,
-    r: &dyn Recognize,
+    r: &Recognition,
     frames: &[gif::RgbaImage],
     text: &str,
     posted: &Posted,
 ) {
-    let seen = match recognize::recognize_all(r, frames, config::RECOGNITION_MIN_SCORE) {
-        Ok(seen) => seen,
-        // no model: the message stays as it is, there is nothing to add
+    let seen = match r.recognize_all(frames, config::RECOGNITION_MIN_SCORE) {
+        Ok(seen) => recognition::describe(&seen),
         Err(e) => {
             eprintln!("alarm: {e}");
-            return;
+            format!(
+                "could not tell ({})",
+                e.strip_prefix("recognition: ").unwrap_or(&e)
+            )
         }
     };
     let Some(id) = posted.wait(POST_WAIT) else {
         return;
     };
-    let text = format!("{text}\nSeen: {}", recognition::describe(&seen));
+    let text = format!("{text}\nSeen: {seen}");
     if let Err(e) = alarms.chat.edit(id, &text) {
         eprintln!("alarm: {e}");
     }
@@ -743,6 +746,8 @@ pub(crate) mod tests {
         assert!(book.report(3).starts_with("Latest 3 alarms"));
     }
 
+    use crate::recognize::Recognize;
+
     /// Sees a person in frames whose first pixel is red, more sure the redder;
     /// fails on black ones; counts the frames it is given.
     struct FakeRecognizer(Mutex<usize>);
@@ -768,7 +773,7 @@ pub(crate) mod tests {
     fn with_recognizer(chat: Arc<FakeChat>) -> (Arc<Alarms>, Arc<FakeRecognizer>) {
         let r = Arc::new(FakeRecognizer(Mutex::new(0)));
         let mut a = Arc::try_unwrap(alarms(chat, true)).ok().unwrap();
-        a.recognizer = Some(r.clone());
+        a.recognizer = Some(Arc::new(Recognition::new(r.clone(), 1)));
         (Arc::new(a), r)
     }
 
@@ -840,9 +845,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn without_a_model_the_message_stays_as_it_is() {
+    fn without_a_model_the_message_says_so() {
         let (chat, rx) = fake_chat();
-        let (a, r) = with_recognizer(chat);
+        let (a, _) = with_recognizer(chat);
         let t0 = Instant::now();
         start_alarm(
             &a,
@@ -862,15 +867,15 @@ pub(crate) mod tests {
             Duration::ZERO,
             Duration::ZERO,
         );
-        let deadline = Instant::now() + WAIT;
-        while *lock(&r.0) == 0 {
-            assert!(Instant::now() < deadline, "never recognised");
-            thread::sleep(Duration::from_millis(5));
+        match rx.recv_timeout(WAIT).expect("the message was not changed") {
+            Sent::Edit(101, edited) => {
+                assert!(
+                    edited.ends_with("\nSeen: could not tell (no model)"),
+                    "{edited}"
+                )
+            }
+            other => panic!("{other:?}"),
         }
-        assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "changed without a model"
-        );
     }
 
     #[test]

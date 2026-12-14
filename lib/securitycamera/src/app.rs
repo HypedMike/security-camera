@@ -24,7 +24,7 @@ use crate::env;
 use crate::livegraph::{self, Graph};
 use crate::miniapp::{self, Access, Members};
 use crate::monitor::Monitor;
-use crate::recognize::{Recognize, Recognizer};
+use crate::recognize::{self, Recognition, Recognizer};
 use crate::stream::{Stream, Tick};
 use crate::sysinfo;
 use crate::syswatch::{self, Limits, Reading};
@@ -316,8 +316,19 @@ pub fn run() -> Result<(), String> {
         book: AlarmBook::new(),
         clips: ClipRecorder::new(),
         gifs,
-        recognizer: recognition_on(env::get)
-            .then(|| Recognizer::start(config::RECOGNITION_MODEL) as Arc<dyn Recognize>),
+        recognizer: recognition_on(env::get).then(|| {
+            // without the model the alarms still work, Telegram is told once
+            let chat = chat.clone();
+            let recognizer = Recognizer::start(config::RECOGNITION_MODEL, move |e| {
+                if let Err(e) = chat.send_message(&recognition_off_message(&e)) {
+                    eprintln!("object recognition: {e}");
+                }
+            });
+            Arc::new(Recognition::new(
+                recognizer,
+                recognize::max_alarms(env::get),
+            ))
+        }),
     });
     {
         let alarms = alarms.clone();
@@ -760,6 +771,15 @@ pub fn send_daily_report(
     {
         eprintln!("daily report: {e}");
     }
+}
+
+/// What Telegram is told when the model can't be downloaded or loaded.
+fn recognition_off_message(e: &str) -> String {
+    format!(
+        "Object recognition is off: {}\nThe alarms still work, without saying what is seen. \
+         The model is tried again at the next start.",
+        e.strip_prefix("recognition: ").unwrap_or(e)
+    )
 }
 
 /// Whether the objects in the alarm clips are recognised: OBJECT_RECOGNITION
@@ -1355,6 +1375,16 @@ mod tests {
         let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
         send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), None, EN);
         assert!(text_of(&rx).starts_with("i'm alive, tonight there have been no alarms"));
+    }
+
+    #[test]
+    fn telegram_is_told_why_recognition_is_off() {
+        assert_eq!(
+            recognition_off_message("recognition: download failed: timeout"),
+            "Object recognition is off: download failed: timeout\n\
+             The alarms still work, without saying what is seen. \
+             The model is tried again at the next start."
+        );
     }
 
     #[test]
