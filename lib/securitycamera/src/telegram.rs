@@ -29,6 +29,8 @@ pub trait Chat: Send + Sync {
     /// Posts text with a button that opens the mini app at `url`. Telegram
     /// only allows these buttons in private chats.
     fn send_web_app_button(&self, text: &str, label: &str, url: &str) -> Result<(), String>;
+    /// Replaces the text of the message `message_id`, one this bot sent.
+    fn edit(&self, message_id: i64, text: &str) -> Result<(), String>;
 }
 
 /// A text message received in the configured chat.
@@ -474,6 +476,14 @@ impl Chat for Bot {
         )
         .map(|_| ())
     }
+
+    fn edit(&self, message_id: i64, text: &str) -> Result<(), String> {
+        self.post(
+            "editMessageText",
+            json!({"chat_id": self.chat_id, "message_id": message_id, "text": text}),
+        )
+        .map(|_| ())
+    }
 }
 
 impl crate::miniapp::Members for Bot {
@@ -655,6 +665,18 @@ mod tests {
         assert_eq!(r.json(), json!({"chat_id": "42", "text": "hi"}));
         assert!(Bot::new("", "42").is_err());
         assert!(Bot::new("t", "").is_err());
+    }
+
+    #[test]
+    fn edit_names_the_message() {
+        let f = fake(|_| ok("{}"));
+        f.bot("42").edit(321, "new text").unwrap();
+        let r = f.last();
+        assert_eq!(r.path, "/botTOKEN/editMessageText");
+        assert_eq!(
+            r.json(),
+            json!({"chat_id": "42", "message_id": 321, "text": "new text"})
+        );
     }
 
     #[test]

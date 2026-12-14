@@ -1,0 +1,12 @@
+[package]
+name = "recognition"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sha2 = "0.10"
+tract-onnx = "0.23"
+ureq = "2"
+
+[dev-dependencies]
+jpeg-decoder = "0.3"

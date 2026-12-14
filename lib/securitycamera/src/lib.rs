@@ -16,6 +16,7 @@ pub mod ignore;
 pub mod livegraph;
 pub mod miniapp;
 pub mod monitor;
+pub mod recognize;
 pub mod stream;
 pub mod sysinfo;
 pub mod syswatch;
