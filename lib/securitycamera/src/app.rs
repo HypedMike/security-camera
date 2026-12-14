@@ -24,6 +24,7 @@ use crate::env;
 use crate::livegraph::{self, Graph};
 use crate::miniapp::{self, Access, Members};
 use crate::monitor::Monitor;
+use crate::recognize::{Recognize, Recognizer};
 use crate::stream::{Stream, Tick};
 use crate::sysinfo;
 use crate::syswatch::{self, Limits, Reading};
@@ -315,6 +316,8 @@ pub fn run() -> Result<(), String> {
         book: AlarmBook::new(),
         clips: ClipRecorder::new(),
         gifs,
+        recognizer: recognition_on(env::get)
+            .then(|| Recognizer::start(config::RECOGNITION_MODEL) as Arc<dyn Recognize>),
     });
     {
         let alarms = alarms.clone();
@@ -757,6 +760,18 @@ pub fn send_daily_report(
     {
         eprintln!("daily report: {e}");
     }
+}
+
+/// Whether the objects in the alarm clips are recognised: OBJECT_RECOGNITION
+/// (read with `get`), on unless it is set to a false value (0, false, no, off).
+pub fn recognition_on(get: impl Fn(&str) -> String) -> bool {
+    !matches!(
+        get("OBJECT_RECOGNITION")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "f" | "false" | "no" | "off"
+    )
 }
 
 /// The language in MESSAGE_LANGUAGE (read with `get`): "en" or "it", English
@@ -1343,6 +1358,17 @@ mod tests {
     }
 
     #[test]
+    fn object_recognition_is_on_unless_turned_off() {
+        let get = |v: &'static str| move |_: &str| v.to_owned();
+        for v in ["", "1", "true", "yes"] {
+            assert!(recognition_on(get(v)), "{v:?}");
+        }
+        for v in ["0", "false", "FALSE", " off ", "no"] {
+            assert!(!recognition_on(get(v)), "{v:?}");
+        }
+    }
+
+    #[test]
     fn the_language_is_read_from_the_environment_and_told_to_gemini() {
         use dailyreport::Language::{English, Italian};
         let get = |v: &'static str| move |_: &str| v.to_owned();
@@ -1488,6 +1514,7 @@ mod tests {
             book: AlarmBook::new(),
             clips: ClipRecorder::new(),
             gifs: Some(store),
+            recognizer: None,
         });
 
         {

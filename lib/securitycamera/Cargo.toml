@@ -18,6 +18,7 @@ dailyreport = { path = "../dailyreport" }
 detection = { path = "../detection" }
 gif = { path = "../gif" }
 my_video = { path = "../my_video" }
+recognition = { path = "../recognition" }
 recorder = { path = "../recorder" }
 streaming = { path = "../streaming" }
 

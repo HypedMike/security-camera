@@ -409,6 +409,7 @@ mod tests {
             book: AlarmBook::new(),
             clips: ClipRecorder::new(),
             gifs,
+            recognizer: None,
         });
         let cmds = Commands::new(
             chat.clone(),
@@ -658,6 +659,9 @@ mod tests {
             }
             fn send_web_app_button(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
                 Err("down".into())
+            }
+            fn edit(&self, id: i64, t: &str) -> Result<(), String> {
+                self.0.edit(id, t)
             }
         }
         let Fixture { cmds, rx, chat, .. } = f;

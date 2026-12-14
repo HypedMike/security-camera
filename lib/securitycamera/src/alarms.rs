@@ -1,11 +1,12 @@
 //! What happens when motion is detected: the alarm is told at once, its GIF
 //! is recorded in the background, and it is sent to whoever reacts to the
-//! message.
+//! message. Once the clip is recorded, the objects in it are looked for and
+//! the message is changed to say what they are.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,8 @@ use gif::store::{Error as StoreError, Store};
 use my_video::Frame;
 
 use crate::clips::{ClipRecorder, Recorded};
-use crate::config::Values;
+use crate::config::{self, Values};
+use crate::recognize::{self, Recognize};
 use crate::telegram::{Chat, Reaction};
 use crate::util::lock;
 use crate::waveform::{self, Trace};
@@ -117,6 +119,35 @@ pub struct Alarms {
     pub clips: ClipRecorder,
     /// Without the store the alarms still work, they just have no GIF.
     pub gifs: Option<Arc<Store>>,
+    /// Finds the objects in the clip of an alarm. Without it the message
+    /// stays as it is.
+    pub recognizer: Option<Arc<dyn Recognize>>,
+}
+
+/// The id of an alarm message once the attempt to send it is over: `None`
+/// inside if it could not be sent.
+#[derive(Default)]
+struct Posted {
+    id: Mutex<Option<Option<i64>>>,
+    ready: Condvar,
+}
+
+impl Posted {
+    fn set(&self, id: Option<i64>) {
+        *lock(&self.id) = Some(id);
+        self.ready.notify_all();
+    }
+
+    /// Waits until the message is sent or could not be; a send that takes
+    /// longer than `wait` counts as failed.
+    fn wait(&self, wait: Duration) -> Option<i64> {
+        let guard = lock(&self.id);
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(guard, wait, |id| id.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.flatten()
+    }
 }
 
 /// A random code to save a GIF under: six hex digits, short enough to type in
@@ -133,6 +164,9 @@ pub fn new_code() -> Result<String, String> {
 /// it: the frame that set it off, the ones of the next `v.alarm_gif_span`,
 /// at `v.alarm_gif_fps` a second, and the ones kept from just before it. The GIF is saved under the code in the
 /// message, and goes out when somebody reacts to the message with any emoji.
+/// When the clip is recorded, [`Alarms::recognizer`] looks for objects in a few
+/// of its frames, and the message gets a line that says what it saw ("Seen:
+/// person 87%, dog 64%"), each with how sure it is.
 /// The GIF has the waveform of the motion score along the bottom: `threshold`
 /// is the score that set the alarm off, drawn on it. The caller feeds the
 /// scores with [`ClipRecorder::score`], the one of `frame` included.
@@ -165,11 +199,18 @@ pub fn start_alarm(
         ));
     }
     // the message must not wait for the camera loop, nor the recording for the message
+    let posted = Arc::new(Posted::default());
     {
-        let (alarms, a) = (alarms.clone(), a.clone());
+        let (alarms, a, text, posted) = (alarms.clone(), a.clone(), text.clone(), posted.clone());
         thread::spawn(move || match alarms.chat.send(&text) {
-            Ok(id) => alarms.book.posted(&a, id),
-            Err(e) => eprintln!("alarm: {e}"),
+            Ok(id) => {
+                alarms.book.posted(&a, id);
+                posted.set(Some(id));
+            }
+            Err(e) => {
+                eprintln!("alarm: {e}");
+                posted.set(None);
+            }
         });
     }
 
@@ -179,6 +220,12 @@ pub fn start_alarm(
     let done = {
         let alarms = alarms.clone();
         move |recorded: Recorded| {
+            // the objects are looked for alongside the GIF, not after it
+            if let Some(r) = &alarms.recognizer {
+                let frames = recognize::pick(&recorded.frames, config::RECOGNITION_FRAMES);
+                let (alarms, r) = (alarms.clone(), r.clone());
+                thread::spawn(move || tell_what_is_seen(&alarms, &*r, &frames, &text, &posted));
+            }
             let result = match (&code, &alarms.gifs) {
                 (Err(e), _) => Err(e.clone()),
                 (Ok(_), None) => Err("GIFs are not being saved".to_owned()),
@@ -202,6 +249,36 @@ pub fn start_alarm(
         threshold,
         done,
     );
+}
+
+/// How long the message of an alarm may take to go out before what is seen
+/// in its clip is given up on.
+const POST_WAIT: Duration = Duration::from_secs(120);
+
+/// Looks for objects in `frames` and adds what it found to the alarm message,
+/// whose text is `text`, once it is sent.
+fn tell_what_is_seen(
+    alarms: &Alarms,
+    r: &dyn Recognize,
+    frames: &[gif::RgbaImage],
+    text: &str,
+    posted: &Posted,
+) {
+    let seen = match recognize::recognize_all(r, frames, config::RECOGNITION_MIN_SCORE) {
+        Ok(seen) => seen,
+        // no model: the message stays as it is, there is nothing to add
+        Err(e) => {
+            eprintln!("alarm: {e}");
+            return;
+        }
+    };
+    let Some(id) = posted.wait(POST_WAIT) else {
+        return;
+    };
+    let text = format!("{text}\nSeen: {}", recognition::describe(&seen));
+    if let Err(e) = alarms.chat.edit(id, &text) {
+        eprintln!("alarm: {e}");
+    }
 }
 
 /// Draws the waveform on the frames of `rec`, encodes them as a GIF, `delay`
@@ -302,6 +379,7 @@ pub(crate) mod tests {
         Animation(Vec<u8>, String),
         AnimationReply(Vec<u8>, String, i64),
         Button(String, String, String),
+        Edit(i64, String),
     }
 
     /// A chat that hands out message ids from 100 and reports what it is sent.
@@ -356,6 +434,9 @@ pub(crate) mod tests {
         fn send_web_app_button(&self, text: &str, label: &str, url: &str) -> Result<(), String> {
             self.push(Sent::Button(text.into(), label.into(), url.into()))
         }
+        fn edit(&self, message_id: i64, text: &str) -> Result<(), String> {
+            self.push(Sent::Edit(message_id, text.into()))
+        }
     }
 
     pub fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -395,6 +476,7 @@ pub(crate) mod tests {
             book: AlarmBook::new(),
             clips: ClipRecorder::new(),
             gifs,
+            recognizer: None,
         })
     }
 
@@ -659,6 +741,159 @@ pub(crate) mod tests {
         }
         assert_eq!(book.request(7).1, Action::Unknown);
         assert!(book.report(3).starts_with("Latest 3 alarms"));
+    }
+
+    /// Sees a person in frames whose first pixel is red, more sure the redder;
+    /// fails on black ones; counts the frames it is given.
+    struct FakeRecognizer(Mutex<usize>);
+    impl Recognize for FakeRecognizer {
+        fn recognize(
+            &self,
+            f: &gif::RgbaImage,
+            min: f32,
+        ) -> Result<Vec<recognition::Seen>, String> {
+            *lock(&self.0) += 1;
+            let score = f.pix[0] as f32 / 10.0;
+            match f.pix[0] {
+                0 => Err("no model".into()),
+                _ if score < min => Ok(vec![]),
+                _ => Ok(vec![recognition::Seen {
+                    label: "person",
+                    score,
+                }]),
+            }
+        }
+    }
+
+    fn with_recognizer(chat: Arc<FakeChat>) -> (Arc<Alarms>, Arc<FakeRecognizer>) {
+        let r = Arc::new(FakeRecognizer(Mutex::new(0)));
+        let mut a = Arc::try_unwrap(alarms(chat, true)).ok().unwrap();
+        a.recognizer = Some(r.clone());
+        (Arc::new(a), r)
+    }
+
+    #[test]
+    fn the_message_is_changed_to_say_what_is_seen() {
+        let (chat, rx) = fake_chat();
+        let (a, r) = with_recognizer(chat);
+        let t0 = Instant::now();
+        start_alarm(
+            &a,
+            Local::now(),
+            t0,
+            &frame(5),
+            "background",
+            0.1,
+            0.05,
+            values(),
+        );
+        let message = text(&rx);
+        finish_clip(&a, t0);
+        // frames 1..=10: the alarm's (5) and the ones of the next 0.5 s at 4 a
+        // second; the best one is 0.9 (frame 9) if picked, 0.5 at least
+        match rx.recv_timeout(WAIT).expect("the message was not changed") {
+            Sent::Edit(101, edited) => {
+                let (head, seen) = edited.rsplit_once("\nSeen: person ").expect(&edited);
+                assert_eq!(head, message);
+                assert!(seen.ends_with('%'), "{edited}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let looked = *lock(&r.0);
+        assert!(
+            (1..=config::RECOGNITION_FRAMES).contains(&looked),
+            "{looked} frames"
+        );
+    }
+
+    #[test]
+    fn nothing_seen_is_said_too() {
+        let (chat, rx) = fake_chat();
+        let (a, _) = with_recognizer(chat);
+        let t0 = Instant::now();
+        // scores of 0.1: under the least certainty
+        start_alarm(
+            &a,
+            Local::now(),
+            t0,
+            &frame(1),
+            "background",
+            0.1,
+            0.05,
+            values(),
+        );
+        text(&rx);
+        // a clip of only the first frame: the next ones come too late
+        a.clips.frame(
+            &frame(1),
+            t0 + Duration::from_secs(10),
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        match rx.recv_timeout(WAIT).expect("the message was not changed") {
+            Sent::Edit(101, edited) => {
+                assert!(edited.ends_with("\nSeen: nothing recognised"), "{edited}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_a_model_the_message_stays_as_it_is() {
+        let (chat, rx) = fake_chat();
+        let (a, r) = with_recognizer(chat);
+        let t0 = Instant::now();
+        start_alarm(
+            &a,
+            Local::now(),
+            t0,
+            &frame(0),
+            "background",
+            0.1,
+            0.05,
+            values(),
+        );
+        text(&rx);
+        a.clips.frame(
+            &frame(0),
+            t0 + Duration::from_secs(10),
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let deadline = Instant::now() + WAIT;
+        while *lock(&r.0) == 0 {
+            assert!(Instant::now() < deadline, "never recognised");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "changed without a model"
+        );
+    }
+
+    #[test]
+    fn what_is_seen_waits_for_the_message_and_not_for_a_failed_one() {
+        let p = Arc::new(Posted::default());
+        {
+            let p = p.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                p.set(Some(7));
+            });
+        }
+        assert_eq!(p.wait(WAIT), Some(7));
+
+        // a message that could not be sent: nothing to change, and no waiting
+        let failed = Posted::default();
+        failed.set(None);
+        let t = Instant::now();
+        assert_eq!(failed.wait(WAIT), None);
+        assert!(t.elapsed() < Duration::from_secs(1));
+
+        // one that never goes out is given up on
+        assert_eq!(Posted::default().wait(Duration::from_millis(20)), None);
     }
 
     #[test]

@@ -32,6 +32,17 @@ pub const GIF_DIR: &str = "gifs";
 /// oldest GIFs are deleted.
 pub const GIF_STORAGE_LIMIT: u64 = 1 << 30;
 
+/// Where the object recognition model is kept; it is downloaded there on the
+/// first run (see the `recognition` crate).
+pub const RECOGNITION_MODEL: &str = "models/yolox_nano.onnx";
+
+/// How many frames of an alarm's clip the objects are looked for in, spread
+/// over the whole clip.
+pub const RECOGNITION_FRAMES: usize = 5;
+
+/// The least certainty (0 to 1) an object needs to be named in the alarm message.
+pub const RECOGNITION_MIN_SCORE: f32 = 0.5;
+
 /// The hour (local time, 0-23) the daily "i'm alive" message is sent at.
 pub const DAILY_REPORT_HOUR: u32 = 9;
 
