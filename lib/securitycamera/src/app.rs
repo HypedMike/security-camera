@@ -431,7 +431,7 @@ pub fn run() -> Result<(), String> {
                         "",
                         "",
                         weather_coordinates(env::get),
-                        (client, dailyreport::roll()),
+                        client,
                         *lock(&language),
                     ) {
                         Ok(p) => {
@@ -690,9 +690,8 @@ pub struct Prepared {
     text: String,
 }
 
-/// Asks Gemini (the client and the random number in [0, 1) rolled for the
-/// joke, which is made if it is over 0.4) to word the daily message of the
-/// day of `now`. The other arguments are as for `send_daily_report`. Tried
+/// Asks Gemini (`client`) to word the daily message of the day of `now`,
+/// always with a joke or a pun. The other arguments are as for `send_daily_report`. Tried
 /// once: the caller tries again if it fails.
 pub fn prepare_daily_report(
     monitor: &Monitor,
@@ -700,18 +699,11 @@ pub fn prepare_daily_report(
     api: &str,
     calendar_api: &str,
     coordinates: (f64, f64),
-    (client, rolled): (&dailyreport::gemini::Client, f64),
+    client: &dailyreport::gemini::Client,
     language: dailyreport::Language,
 ) -> Result<Prepared, String> {
     let facts = daily_facts(monitor, now, api, calendar_api, coordinates, 1);
-    let text = dailyreport::compose_ai(
-        client,
-        now,
-        &facts.plain,
-        dailyreport::wants_joke(rolled),
-        language,
-        AI_TIMEOUT,
-    )?;
+    let text = dailyreport::compose_ai(client, now, &facts.plain, language, AI_TIMEOUT)?;
     Ok(Prepared {
         day: now.date_naive(),
         alarms: facts.alarms,
@@ -1303,8 +1295,7 @@ mod tests {
             Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap(),
             Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap(),
         );
-        let prepared =
-            prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).unwrap();
+        let prepared = prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), &ai, EN).unwrap();
         send_daily_report(&*chat, &m, nine, DOWN, DOWN, (0.0, 0.0), Some(prepared), EN);
         assert_eq!(text_of(&rx), "Buongiorno, all quiet!");
         let seen = seen.lock().unwrap();
@@ -1325,26 +1316,20 @@ mod tests {
     }
 
     #[test]
-    fn the_joke_is_made_only_when_the_roll_is_over_0_4() {
-        for (rolled, joke) in [(0.0, false), (0.4, false), (0.41, true), (0.99, true)] {
-            let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
-            let (url, seen) = fake_gemini(
-                200,
-                r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
-            );
-            // the Immacolata
-            let now = Local.with_ymd_and_hms(2026, 12, 8, 8, 0, 0).unwrap();
-            let ai = gemini_for(&url);
-            prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, rolled), EN).unwrap();
-            let request = seen.lock().unwrap()[0].clone();
-            assert_eq!(request.contains("joke or pun"), joke, "{rolled}: {request}");
-            assert_eq!(
-                request.contains("Do not make jokes"),
-                !joke,
-                "{rolled}: {request}"
-            );
-            assert!(request.contains("Immacolata Concezione"), "{request}");
-        }
+    fn the_joke_is_made_every_day() {
+        let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
+        let (url, seen) = fake_gemini(
+            200,
+            r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+        );
+        // the Immacolata
+        let now = Local.with_ymd_and_hms(2026, 12, 8, 8, 0, 0).unwrap();
+        let ai = gemini_for(&url);
+        prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), &ai, EN).unwrap();
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.contains("joke or pun"), "{request}");
+        assert!(request.contains("a little funny"), "{request}");
+        assert!(request.contains("Immacolata Concezione"), "{request}");
     }
 
     #[test]
@@ -1361,7 +1346,7 @@ mod tests {
             let m = Monitor::new("", NAME_BACKGROUND, &[], Duration::from_secs(5));
             let ai = gemini_for(&url);
             assert!(
-                prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).is_err(),
+                prepare_daily_report(&m, now, DOWN, DOWN, (0.0, 0.0), &ai, EN).is_err(),
                 "{url}"
             );
         }
@@ -1415,8 +1400,7 @@ mod tests {
         let ai = gemini_for(&url);
         let eight = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
         let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
-        let p =
-            prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), Italian).unwrap();
+        let p = prepare_daily_report(&m, eight, DOWN, DOWN, (0.0, 0.0), &ai, Italian).unwrap();
         assert!(seen.lock().unwrap()[0].contains("Write in Italian,"));
 
         // /language changed it after the request: the message is in the old one
@@ -1434,9 +1418,8 @@ mod tests {
         let ai = gemini_for(&url);
         let eight = Local.with_ymd_and_hms(2026, 11, 3, 8, 0, 0).unwrap();
         let nine = Local.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
-        let prepare = |m: &Monitor| {
-            prepare_daily_report(m, eight, DOWN, DOWN, (0.0, 0.0), (&ai, 0.9), EN).unwrap()
-        };
+        let prepare =
+            |m: &Monitor| prepare_daily_report(m, eight, DOWN, DOWN, (0.0, 0.0), &ai, EN).unwrap();
         let plain = |m: &Monitor, now, p| {
             let (chat, rx) = fake_chat();
             send_daily_report(&*chat, m, now, DOWN, DOWN, (0.0, 0.0), Some(p), EN);

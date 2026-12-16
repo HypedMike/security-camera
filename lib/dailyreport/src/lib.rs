@@ -4,9 +4,7 @@
 
 pub mod gemini;
 
-use std::collections::hash_map::RandomState;
 use std::fmt::Write;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -254,21 +252,6 @@ pub fn fetch_events(api: &str, day: NaiveDate, timeout: Duration) -> Result<Vec<
         .collect())
 }
 
-/// A joke or a pun is made when the number rolled (0 to 1) is over this, so
-/// about 6 days in 10.
-pub const NO_JOKE_UP_TO: f64 = 0.4;
-
-/// A random number in [0, 1).
-pub fn roll() -> f64 {
-    let bits = RandomState::new().build_hasher().finish();
-    (bits >> 11) as f64 / (1u64 << 53) as f64
-}
-
-/// Whether the message gets a joke or a pun, given the number `rolled`.
-pub fn wants_joke(rolled: f64) -> bool {
-    rolled > NO_JOKE_UP_TO
-}
-
 /// The language Gemini words the daily message in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -312,7 +295,7 @@ impl Language {
 pub fn ai_system(language: Language) -> String {
     format!(
         "You write the good morning message that a home security camera bot sends on Telegram to its owner every day at 9:00. \
-Write in {}, in a casual, friendly voice, as plain text: no markdown and no more than two emojis. \
+Write in {}, in a casual, friendly and a little funny voice, as plain text: no markdown and no more than two emojis. \
 Be brief: a few short sentences, plus the list of events if there are any. \
 Use only the facts you are given. Never invent alarms, times, temperatures, events or holidays, and keep the titles, times and places of the events as they are written. \
 Never leave out the alarms of the night (or that there were none), that the alarms are paused if they are, the weather and what to do about it, and the events of the day.",
@@ -321,9 +304,9 @@ Never leave out the alarms of the night (or that there were none), that the alar
 }
 
 /// The prompt that asks Gemini to elaborate `base`, the plain message
-/// `compose` made, for the day of `now`. With `joke` the message gets a joke
-/// or a pun, otherwise it has none.
-pub fn ai_prompt(now: DateTime<Local>, base: &str, joke: bool) -> String {
+/// `compose` made, for the day of `now`. The message always gets a joke or a
+/// pun.
+pub fn ai_prompt(now: DateTime<Local>, base: &str) -> String {
     let day = now.date_naive();
     let mut p = format!(
         "Today is {} {}.\n",
@@ -344,11 +327,9 @@ pub fn ai_prompt(now: DateTime<Local>, base: &str, joke: bool) -> String {
             "It is a \"ponte\": a working day between two days off, so many people took the day off.\n",
         );
     }
-    p.push_str(if joke {
-        "Include one short, harmless joke or pun, ideally about the day, the weather, the holiday or one of the events.\n"
-    } else {
-        "Do not make jokes or puns this time.\n"
-    });
+    p.push_str(
+        "Include one short, harmless joke or pun, ideally about the day, the weather, the holiday or one of the events.\n",
+    );
     let _ = write!(
         p,
         "\nThis is the plain message. Rewrite it in your own words, keeping all of its information:\n\n{base}"
@@ -357,16 +338,15 @@ pub fn ai_prompt(now: DateTime<Local>, base: &str, joke: bool) -> String {
 }
 
 /// Asks Gemini to word the daily message in `language`: `base` is the plain
-/// message and `joke` says whether to make a joke. Fails if the answer can't be had.
+/// message. Fails if the answer can't be had.
 pub fn compose_ai(
     client: &gemini::Client,
     now: DateTime<Local>,
     base: &str,
-    joke: bool,
     language: Language,
     timeout: Duration,
 ) -> Result<String, String> {
-    client.generate(&ai_system(language), &ai_prompt(now, base, joke), timeout)
+    client.generate(&ai_system(language), &ai_prompt(now, base), timeout)
 }
 
 /// The message sent after the daily report on a "ponte".
@@ -897,33 +877,25 @@ mod tests {
     }
 
     #[test]
-    fn the_joke_needs_a_roll_over_0_4() {
-        assert!(!wants_joke(0.0) && !wants_joke(0.4));
-        assert!(wants_joke(0.41) && wants_joke(0.999));
-        for _ in 0..100 {
-            assert!((0.0..1.0).contains(&roll()));
-        }
-    }
-
-    #[test]
     fn the_prompt_tells_the_day_and_the_holiday() {
         let at = |y, mo, d| local(y, mo, d, 9, 0);
         // Christmas, a Friday
-        let p = ai_prompt(at(2026, 12, 25), "BASE", true);
+        let p = ai_prompt(at(2026, 12, 25), "BASE");
         assert!(p.contains("Friday 25 December 2026"), "{p}");
         assert!(p.contains("public holiday in Italy: Natale"), "{p}");
         assert!(p.contains("joke or pun") && p.ends_with("BASE"), "{p}");
         // Easter Monday 2027 is 29 March
-        assert!(ai_prompt(at(2027, 3, 29), "", false).contains("Pasquetta"));
-        assert!(ai_prompt(at(2026, 11, 7), "", false).contains("weekend"));
-        let p = ai_prompt(at(2026, 11, 3), "", false);
+        assert!(ai_prompt(at(2027, 3, 29), "").contains("Pasquetta"));
+        assert!(ai_prompt(at(2026, 11, 7), "").contains("weekend"));
+        // the joke is made every day, a plain working day too
+        let p = ai_prompt(at(2026, 11, 3), "");
         assert!(
-            p.contains("working day") && p.contains("Do not make jokes"),
+            p.contains("working day") && p.contains("joke or pun"),
             "{p}"
         );
         assert!(!p.contains("ponte"), "{p}");
         // Monday 7 Dec 2026 is a ponte
-        assert!(ai_prompt(at(2026, 12, 7), "", false).contains("ponte"));
+        assert!(ai_prompt(at(2026, 12, 7), "").contains("ponte"));
     }
 
     #[test]
