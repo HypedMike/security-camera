@@ -509,6 +509,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Timelike;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -956,14 +957,18 @@ mod tests {
     fn run_stops_when_asked() {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
+        // hours far from now, so neither comes during the test whatever the
+        // time it runs at (fixed hours made it fail between 8 and 9)
+        let hour = (Local::now().hour() + 12) % 24;
+        let prefetch_hour = (hour + 23) % 24;
         let t = thread::spawn(move || {
             run(
                 &stop2,
-                8,
+                prefetch_hour,
                 Duration::from_secs(600),
-                9,
-                |_| panic!("not at 8 o'clock"),
-                |_| panic!("not at 9 o'clock"),
+                hour,
+                |_| panic!("not at the prefetch hour"),
+                |_| panic!("not at the report hour"),
             )
         });
         thread::sleep(Duration::from_millis(50));
