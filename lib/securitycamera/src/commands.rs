@@ -11,6 +11,7 @@
 //! /hd <code>   sends the GIF of the alarm with that code, like a reaction to the alarm message
 //! /app     opens the mini app with the live view and the motion graph
 //! /language [code]  shows the language of the daily message, or changes it (and saves it)
+//! /speaker [n]  lists the audio outputs the voice notes can be played on, or chooses one (and saves it)
 //! /update  pulls, rebuilds and restarts the program
 //! ```
 
@@ -30,6 +31,7 @@ use crate::monitor::Monitor;
 use crate::stream::Stream;
 use crate::telegram::{Bot, Chat, Message};
 use crate::util::lock;
+use crate::voicenotes::{self, VoiceNotes};
 use crate::{sysinfo, update};
 
 /// How many alarms /alarms lists.
@@ -103,6 +105,8 @@ pub struct Commands {
     /// Stopping the stream is how /update makes main restart.
     pub shutdown: Arc<Shutdown>,
     pub state: Arc<State>,
+    /// The voice notes played on the speakers, `None` if they are off.
+    pub voice_notes: Option<Arc<VoiceNotes>>,
     updating: AtomicBool,
 }
 
@@ -129,6 +133,7 @@ impl Commands {
         language: Arc<Mutex<Language>>,
         shutdown: Arc<Shutdown>,
         state: Arc<State>,
+        voice_notes: Option<Arc<VoiceNotes>>,
     ) -> Arc<Commands> {
         Arc::new(Commands {
             chat,
@@ -146,6 +151,7 @@ impl Commands {
             update_timeout: paths.update_timeout,
             shutdown,
             state,
+            voice_notes,
             updating: AtomicBool::new(false),
         })
     }
@@ -198,6 +204,7 @@ impl Commands {
             "app" => self.app(),
             "update" => self.update(),
             "language" => self.language(&m.args()),
+            "speaker" => self.speaker(&m.args()),
             _ => {}
         }
     }
@@ -284,6 +291,61 @@ impl Commands {
                 ),
             },
         );
+    }
+
+    /// Lists the audio outputs the voice notes can be played on, or chooses
+    /// one by its number in the list ("default" for the one of the system)
+    /// and saves its id in `.env`.
+    fn speaker(self: &Arc<Self>, args: &[&str]) {
+        let Some(notes) = self.voice_notes.clone() else {
+            return self.reply(
+                "speaker",
+                "The voice notes are not played: VOICE_NOTES is false in .env.",
+            );
+        };
+        let (me, arg) = (self.clone(), args.first().map(|a| a.to_lowercase()));
+        // asking the system for its outputs can take a moment
+        thread::spawn(move || {
+            let text = match arg.as_deref() {
+                None => match notes.outputs() {
+                    Ok(outputs) => voicenotes::outputs_text(&outputs, &notes.output()),
+                    Err(e) => format!("Could not list the speakers: {e}"),
+                },
+                Some("default") => {
+                    me.choose_speaker(&notes, "", "the default speaker of the system")
+                }
+                Some(n) => match (n.parse::<usize>(), notes.outputs()) {
+                    (_, Err(e)) => format!("Could not list the speakers: {e}"),
+                    (Ok(n), Ok(outputs)) if (1..=outputs.len()).contains(&n) => {
+                        let o = &outputs[n - 1];
+                        me.choose_speaker(&notes, &o.id, &format!("{} ({})", o.name, o.id))
+                    }
+                    (_, Ok(outputs)) => format!(
+                        "No speaker {n:?}: send /speaker <number> with a number from 1 to {}, \
+                         or /speaker default. Send /speaker to see the list.",
+                        outputs.len()
+                    ),
+                },
+            };
+            me.reply("speaker", text);
+        });
+    }
+
+    /// Plays the next voice notes on the output `id` and saves it in `.env`
+    /// as VOICE_DEVICE; `what` names it in the answer.
+    fn choose_speaker(&self, notes: &VoiceNotes, id: &str, what: &str) -> String {
+        notes.set_output(id);
+        let saved = env::save(&self.env_file, "VOICE_DEVICE", id);
+        env::set("VOICE_DEVICE", id);
+        match saved {
+            Ok(()) => format!(
+                "The voice notes will be played on {what}, saved in {}.",
+                self.env_file
+            ),
+            Err(e) => format!(
+                "The voice notes will be played on {what}, but it is not saved: it will be lost at the next restart ({e})."
+            ),
+        }
     }
 
     fn hd(self: &Arc<Self>, args: &[&str]) {
@@ -374,9 +436,12 @@ mod tests {
     use crate::clips::ClipRecorder;
     use crate::config;
     use crate::detector::{NAME_BACKGROUND, NAME_DIFFERENCE};
+    use crate::telegram::Files;
+    use crate::voicenotes::Speakers;
     use chrono::Local;
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
+    use voice::{Output, Played};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -429,6 +494,7 @@ mod tests {
             Arc::new(Mutex::new(Language::English)),
             Arc::new(Shutdown::new()),
             Arc::new(State::default()),
+            Some(Arc::new(fake_voice_notes(chat.clone()))),
         );
         Fixture {
             cmds,
@@ -436,6 +502,43 @@ mod tests {
             chat,
             dir,
         }
+    }
+
+    struct NoFiles;
+
+    impl Files for NoFiles {
+        fn download(&self, _: &str) -> Result<Vec<u8>, String> {
+            Err("no files in the tests".into())
+        }
+        fn react(&self, _: i64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Voice notes with two speakers: the default one and HDMI.
+    fn fake_voice_notes(chat: Arc<FakeChat>) -> VoiceNotes {
+        VoiceNotes::start(
+            Arc::new(NoFiles),
+            chat,
+            Speakers {
+                play: Box::new(|_, _| Ok(Played::AsAsked)),
+                list: Box::new(|| {
+                    Ok(vec![
+                        Output {
+                            id: "alsa:default".into(),
+                            name: "default".into(),
+                            default: true,
+                        },
+                        Output {
+                            id: "alsa:hdmi:CARD=HDMI,DEV=0".into(),
+                            name: "HDA Intel HDMI".into(),
+                            default: false,
+                        },
+                    ])
+                }),
+            },
+            "",
+        )
     }
 
     impl Fixture {
@@ -597,6 +700,56 @@ mod tests {
         let f = fixture(false, "");
         f.say("/hd abc123");
         assert_eq!(f.reply(), "The alarm GIFs are not being saved.");
+    }
+
+    #[test]
+    fn speaker_lists_chooses_and_saves_the_output() {
+        let f = fixture(false, "");
+        f.say("/speaker");
+        let list = f.reply();
+        assert!(
+            list.contains("1. default (alsa:default) [system default] ← playing here")
+                && list.contains("2. HDA Intel HDMI (alsa:hdmi:CARD=HDMI,DEV=0)"),
+            "{list}"
+        );
+
+        f.say("/speaker 2");
+        let said = f.reply();
+        assert!(
+            said.contains("HDA Intel HDMI") && said.contains("saved"),
+            "{said}"
+        );
+        let notes = f.cmds.voice_notes.clone().unwrap();
+        assert_eq!(notes.output(), "alsa:hdmi:CARD=HDMI,DEV=0");
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join(".env")).unwrap(),
+            "VOICE_DEVICE=alsa:hdmi:CARD=HDMI,DEV=0\n"
+        );
+        f.say("/speaker");
+        assert!(f.reply().contains("DEV=0) ← playing here"));
+
+        for bad in ["/speaker 3", "/speaker 0", "/speaker hdmi"] {
+            f.say(bad);
+            let said = f.reply();
+            assert!(said.contains("from 1 to 2"), "{bad}: {said}");
+            assert_eq!(notes.output(), "alsa:hdmi:CARD=HDMI,DEV=0", "{bad}");
+        }
+
+        f.say("/speaker Default");
+        assert!(f.reply().contains("default speaker of the system"));
+        assert_eq!(notes.output(), "");
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join(".env")).unwrap(),
+            "VOICE_DEVICE=\n"
+        );
+    }
+
+    #[test]
+    fn speaker_says_when_voice_notes_are_off() {
+        let mut f = fixture(false, "");
+        Arc::get_mut(&mut f.cmds).unwrap().voice_notes = None;
+        f.say("/speaker 1");
+        assert!(f.reply().contains("VOICE_NOTES is false"));
     }
 
     #[test]

@@ -14,11 +14,90 @@ use crate::Pcm;
 /// the length of the sound.
 const TAIL: Duration = Duration::from_millis(300);
 
+/// An audio output of the machine: a sound card, HDMI, a USB speaker...
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// What [`play_on`] takes, e.g. "alsa:front:CARD=PCH,DEV=0". It stays the
+    /// same across restarts, as long as the device is there.
+    pub id: String,
+    /// What the system calls it. Two outputs can have the same name.
+    pub name: String,
+    /// Whether it is the one the system plays on by default.
+    pub default: bool,
+}
+
+/// The audio outputs of the machine, in the order the system gives them.
+pub fn outputs() -> Result<Vec<Output>, String> {
+    let host = cpal::default_host();
+    let default = host
+        .default_output_device()
+        .and_then(|d| d.id().ok())
+        .map(|id| id.to_string());
+    let devices = host
+        .output_devices()
+        .map_err(|e| format!("voice: audio outputs: {e}"))?;
+    let mut out: Vec<Output> = Vec::new();
+    for d in devices {
+        let Ok(id) = d.id() else { continue };
+        let id = id.to_string();
+        if out.iter().any(|o| o.id == id) {
+            continue;
+        }
+        let name = d
+            .description()
+            .map(|desc| desc.name().to_owned())
+            .unwrap_or_else(|_| id.clone());
+        out.push(Output {
+            default: default.as_deref() == Some(id.as_str()),
+            id,
+            name,
+        });
+    }
+    Ok(out)
+}
+
+/// Where a sound was played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Played {
+    /// On the output asked for (the default one if none was).
+    AsAsked,
+    /// The output asked for is not there: on the default one instead.
+    OnDefaultInstead,
+}
+
 /// Plays `pcm` on the default output device and returns when it is over.
 pub fn play(pcm: &Pcm) -> Result<(), String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("voice: no audio output device")?;
+    play_on(pcm, "").map(|_| ())
+}
+
+/// Plays `pcm` on the output with the id `output` (see [`outputs`]), or on
+/// the default one if `output` is "" or not there, and returns when it is
+/// over.
+pub fn play_on(pcm: &Pcm, output: &str) -> Result<Played, String> {
+    let host = cpal::default_host();
+    let chosen = if output.is_empty() {
+        None
+    } else {
+        output
+            .parse::<cpal::DeviceId>()
+            .ok()
+            .and_then(|id| host.device_by_id(&id))
+    };
+    let played = if output.is_empty() || chosen.is_some() {
+        Played::AsAsked
+    } else {
+        Played::OnDefaultInstead
+    };
+    let device = match chosen {
+        Some(d) => d,
+        None => host
+            .default_output_device()
+            .ok_or("voice: no audio output device")?,
+    };
+    play_device(pcm, &device).map(|()| played)
+}
+
+fn play_device(pcm: &Pcm, device: &cpal::Device) -> Result<(), String> {
     let supported = device
         .default_output_config()
         .map_err(|e| format!("voice: audio output: {e}"))?;
@@ -27,14 +106,14 @@ pub fn play(pcm: &Pcm) -> Result<(), String> {
     let frames = Arc::new(fit(pcm, config.sample_rate, config.channels as usize));
 
     match format {
-        SampleFormat::F32 => run::<f32>(&device, config, frames),
-        SampleFormat::F64 => run::<f64>(&device, config, frames),
-        SampleFormat::I16 => run::<i16>(&device, config, frames),
-        SampleFormat::I32 => run::<i32>(&device, config, frames),
-        SampleFormat::I8 => run::<i8>(&device, config, frames),
-        SampleFormat::U16 => run::<u16>(&device, config, frames),
-        SampleFormat::U32 => run::<u32>(&device, config, frames),
-        SampleFormat::U8 => run::<u8>(&device, config, frames),
+        SampleFormat::F32 => run::<f32>(device, config, frames),
+        SampleFormat::F64 => run::<f64>(device, config, frames),
+        SampleFormat::I16 => run::<i16>(device, config, frames),
+        SampleFormat::I32 => run::<i32>(device, config, frames),
+        SampleFormat::I8 => run::<i8>(device, config, frames),
+        SampleFormat::U16 => run::<u16>(device, config, frames),
+        SampleFormat::U32 => run::<u32>(device, config, frames),
+        SampleFormat::U8 => run::<u8>(device, config, frames),
         other => Err(format!("voice: audio sample format {other} not supported")),
     }
 }
