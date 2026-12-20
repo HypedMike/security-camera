@@ -28,9 +28,10 @@ use crate::recognize::{self, Recognition, Recognizer};
 use crate::stream::{Stream, Tick};
 use crate::sysinfo;
 use crate::syswatch::{self, Limits, Reading};
-use crate::telegram::{Bot, Chat};
+use crate::telegram::{Bot, Chat, Files};
 use crate::update;
 use crate::util::{hostname, lock};
+use crate::voicenotes::VoiceNotes;
 
 const USAGE: &str = "usage: securitycamera [-fetch-camera]\n  -fetch-camera  list the cameras again and choose one, even if one is already saved";
 
@@ -333,6 +334,12 @@ pub fn run() -> Result<(), String> {
     {
         let alarms = alarms.clone();
         bot.add_reaction_listener(move |r| alarms::on_reaction(&alarms, r));
+    }
+    // the voice notes sent to the chat are played on the speakers
+    if voice_notes_on(env::get) {
+        let files: Arc<dyn Files> = bot.clone();
+        let notes = VoiceNotes::start(files, chat.clone(), Box::new(voice::play_ogg_opus));
+        bot.add_voice_listener(move |v| notes.queue(v));
     }
     let state = Arc::new(State::default());
     // the language of the daily message: from .env, /language changes it
@@ -777,11 +784,20 @@ fn recognition_off_message(e: &str) -> String {
 /// Whether the objects in the alarm clips are recognised: OBJECT_RECOGNITION
 /// (read with `get`), on unless it is set to a false value (0, false, no, off).
 pub fn recognition_on(get: impl Fn(&str) -> String) -> bool {
+    on_unless_false(&get("OBJECT_RECOGNITION"))
+}
+
+/// Whether the voice notes sent to the chat are played on the speakers:
+/// VOICE_NOTES (read with `get`), on unless it is set to a false value.
+pub fn voice_notes_on(get: impl Fn(&str) -> String) -> bool {
+    on_unless_false(&get("VOICE_NOTES"))
+}
+
+/// Whether a setting that is on by default stays on: anything but a false
+/// value (0, false, no, off).
+fn on_unless_false(value: &str) -> bool {
     !matches!(
-        get("OBJECT_RECOGNITION")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
+        value.trim().to_ascii_lowercase().as_str(),
         "0" | "f" | "false" | "no" | "off"
     )
 }
@@ -1381,6 +1397,24 @@ mod tests {
         for v in ["0", "false", "FALSE", " off ", "no"] {
             assert!(!recognition_on(get(v)), "{v:?}");
         }
+    }
+
+    #[test]
+    fn voice_notes_are_on_unless_turned_off() {
+        let only = |key: &'static str, v: &'static str| {
+            move |k: &str| {
+                if k == key {
+                    v.to_owned()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        assert!(voice_notes_on(only("VOICE_NOTES", "")));
+        assert!(voice_notes_on(only("VOICE_NOTES", "true")));
+        assert!(!voice_notes_on(only("VOICE_NOTES", "false")));
+        // a separate setting from object recognition
+        assert!(voice_notes_on(only("OBJECT_RECOGNITION", "false")));
     }
 
     #[test]

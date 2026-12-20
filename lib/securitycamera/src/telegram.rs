@@ -95,8 +95,35 @@ pub struct Reaction {
     pub from: String,
 }
 
+/// A voice note (recorded with the microphone button) received in the
+/// configured chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Voice {
+    /// The id of the message.
+    pub id: i64,
+    /// What [`Bot::download`] takes to fetch the Ogg Opus file.
+    pub file_id: String,
+    /// Seconds, as the sender's app says.
+    pub duration: i64,
+    /// The sender's username, or their first name if they have none.
+    pub from: String,
+}
+
+/// What the voice notes need from Telegram: [`Bot`] is the real one, the
+/// tests use a fake.
+pub trait Files: Send + Sync {
+    /// The content of a file someone sent to the chat.
+    fn download(&self, file_id: &str) -> Result<Vec<u8>, String>;
+    /// Sets the reaction of the bot to the message `message_id`.
+    fn react(&self, message_id: i64, emoji: &str) -> Result<(), String>;
+}
+
+/// The biggest file the Bot API lets a bot download.
+const MAX_DOWNLOAD: u64 = 20 << 20;
+
 type MessageListener = Box<dyn Fn(&Message) + Send + Sync>;
 type ReactionListener = Box<dyn Fn(&Reaction) + Send + Sync>;
+type VoiceListener = Box<dyn Fn(&Voice) + Send + Sync>;
 
 /// A Telegram bot that talks to one chat.
 pub struct Bot {
@@ -114,6 +141,7 @@ pub struct Bot {
 
     listeners: RwLock<Vec<MessageListener>>,
     reactions: RwLock<Vec<ReactionListener>>,
+    voices: RwLock<Vec<VoiceListener>>,
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -166,6 +194,7 @@ impl Bot {
             poll_timeout: Duration::from_secs(30),
             listeners: RwLock::new(Vec::new()),
             reactions: RwLock::new(Vec::new()),
+            voices: RwLock::new(Vec::new()),
         })
     }
 
@@ -322,6 +351,16 @@ impl Bot {
             .push(Box::new(l));
     }
 
+    /// Registers a listener for the voice notes sent to the configured chat.
+    /// In a group, Telegram only sends them to a bot that is an administrator
+    /// or has its privacy mode turned off (@BotFather, /setprivacy).
+    pub fn add_voice_listener(&self, l: impl Fn(&Voice) + Send + Sync + 'static) {
+        self.voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(l));
+    }
+
     /// Long-polls for new messages and dispatches the ones from the configured
     /// chat to the listeners, in registration order, until `stop` is set.
     /// Listeners run synchronously, so a slow one delays the following
@@ -362,7 +401,18 @@ impl Bot {
                     }
                 }
                 let Some(m) = &u.message else { continue };
-                if m.text.is_empty() || m.chat.id.to_string() != self.chat_id {
+                if m.chat.id.to_string() != self.chat_id {
+                    continue;
+                }
+                if let Some(v) = &m.voice {
+                    self.dispatch_voice(&Voice {
+                        id: m.message_id,
+                        file_id: v.file_id.clone(),
+                        duration: v.duration,
+                        from: m.from.name(),
+                    });
+                }
+                if m.text.is_empty() {
                     continue;
                 }
                 self.dispatch(&Message {
@@ -383,6 +433,12 @@ impl Bot {
             .iter()
         {
             l(r);
+        }
+    }
+
+    fn dispatch_voice(&self, v: &Voice) {
+        for l in self.voices.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            l(v);
         }
     }
 
@@ -486,6 +542,59 @@ impl Chat for Bot {
     }
 }
 
+impl Files for Bot {
+    /// Asks Telegram where the file is (getFile), then fetches it from there.
+    /// The Bot API serves files of at most 20 MB.
+    fn download(&self, file_id: &str) -> Result<Vec<u8>, String> {
+        #[derive(Deserialize)]
+        struct Out {
+            result: File,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            file_path: String,
+        }
+        let body = self.post("getFile", json!({"file_id": file_id}))?;
+        let path = serde_json::from_str::<Out>(&body)
+            .map_err(|e| format!("telegram: decode getFile: {e}"))?
+            .result
+            .file_path;
+        if path.is_empty() {
+            return Err("telegram: getFile gave no path (file too big?)".into());
+        }
+        let url = format!("{}/file/bot{}/{}", self.api, self.token, path);
+        let resp = match self.upload_client.get(&url).call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(status, _)) => {
+                return Err(format!("telegram: download: status {status}"));
+            }
+            Err(_) => return Err(REQUEST_FAILED.into()),
+        };
+        let mut data = Vec::new();
+        resp.into_reader()
+            .take(MAX_DOWNLOAD + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "telegram: download cut off".to_owned())?;
+        if data.len() as u64 > MAX_DOWNLOAD {
+            return Err("telegram: download: file over 20 MB".into());
+        }
+        Ok(data)
+    }
+
+    fn react(&self, message_id: i64, emoji: &str) -> Result<(), String> {
+        self.post(
+            "setMessageReaction",
+            json!({
+                "chat_id": self.chat_id,
+                "message_id": message_id,
+                "reaction": [{"type": "emoji", "emoji": emoji}],
+            }),
+        )
+        .map(|_| ())
+    }
+}
+
 impl crate::miniapp::Members for Bot {
     fn is_member(&self, user_id: i64) -> Result<bool, String> {
         Bot::is_member(self, user_id)
@@ -560,6 +669,15 @@ struct IncomingMessage {
     chat: ChatRef,
     #[serde(default)]
     from: UserRef,
+    voice: Option<VoiceRef>,
+}
+
+#[derive(Deserialize)]
+struct VoiceRef {
+    #[serde(default)]
+    file_id: String,
+    #[serde(default)]
+    duration: i64,
 }
 
 /// The emoji in `new` that are not in `old`.
@@ -964,6 +1082,77 @@ mod tests {
         assert!(
             f.requests()[0].query.contains("message_reaction"),
             "getUpdates does not ask for reactions"
+        );
+    }
+
+    #[test]
+    fn voice_listeners_get_the_voice_notes_of_the_chat() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let (g, t) = (got.clone(), texts.clone());
+        poll(
+            "-42",
+            r#"{"ok":true,"result":[
+                {"update_id":1,"message":{"message_id":5,"date":100,"chat":{"id":-42},"from":{"username":"bob"},
+                    "voice":{"file_id":"F1","file_unique_id":"u","duration":3,"mime_type":"audio/ogg"}}},
+                {"update_id":2,"message":{"message_id":6,"date":101,"chat":{"id":7},"from":{"first_name":"Eve"},
+                    "voice":{"file_id":"F2","duration":1}}},
+                {"update_id":3,"message":{"message_id":7,"date":102,"chat":{"id":-42},"from":{"first_name":"Al"},
+                    "audio":{"file_id":"F3","duration":200}}}]}"#,
+            move |bot, _| {
+                bot.add_voice_listener(move |v| g.lock().unwrap().push(v.clone()));
+                bot.add_listener(move |m| t.lock().unwrap().push(m.clone()));
+            },
+        );
+        assert_eq!(
+            *got.lock().unwrap(),
+            [Voice {
+                id: 5,
+                file_id: "F1".into(),
+                duration: 3,
+                from: "bob".into()
+            }]
+        );
+        assert!(texts.lock().unwrap().is_empty(), "a voice note is no text");
+    }
+
+    #[test]
+    fn download_asks_for_the_path_then_fetches_it() {
+        let f = fake(|req| {
+            if req.path.ends_with("/getFile") {
+                ok(r#"{"ok":true,"result":{"file_id":"F1","file_path":"voice/file_3.oga"}}"#)
+            } else {
+                Response::new(200, "application/octet-stream", "OggS-bytes")
+            }
+        });
+        assert_eq!(f.bot("1").download("F1").unwrap(), b"OggS-bytes");
+        let reqs = f.requests();
+        assert_eq!(reqs[0].path, "/botTOKEN/getFile");
+        assert_eq!(reqs[0].json(), json!({"file_id": "F1"}));
+        assert_eq!(reqs[1].path, "/file/botTOKEN/voice/file_3.oga");
+
+        let missing = fake(|req| {
+            if req.path.ends_with("/getFile") {
+                ok(r#"{"ok":true,"result":{"file_id":"F1","file_path":"voice/x.oga"}}"#)
+            } else {
+                Response::text(404, "gone")
+            }
+        });
+        let e = missing.bot("1").download("F1").unwrap_err();
+        assert!(e.contains("404") && !e.contains("TOKEN"), "{e}");
+        let refused = fake(|_| Response::text(400, "bad file id"));
+        assert!(refused.bot("1").download("nope").is_err());
+    }
+
+    #[test]
+    fn react_sets_one_emoji() {
+        let f = fake(|_| ok(r#"{"ok":true,"result":true}"#));
+        f.bot("-42").react(5, "👌").unwrap();
+        let r = f.last();
+        assert_eq!(r.path, "/botTOKEN/setMessageReaction");
+        assert_eq!(
+            r.json(),
+            json!({"chat_id": "-42", "message_id": 5, "reaction": [{"type": "emoji", "emoji": "👌"}]})
         );
     }
 

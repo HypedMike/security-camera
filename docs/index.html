@@ -50,6 +50,7 @@
     <div class="grid">
       <div class="card"><h3>Motion detection</h3><p>Learns what the empty scene looks like and alarms when a moving blob is large enough, even small or far from the camera. A simpler frame-difference detector can be switched in from Telegram.</p></div>
       <div class="card"><h3>GIF alerts</h3><p>Every alarm is announced in Telegram the moment it is detected. React with 👍 to the message and the GIF of the next 5 seconds is sent as a reply. One alarm every 5 seconds at most.</p></div>
+      <div class="card"><h3>Voice notes on the speakers</h3><p>Send a voice note to the chat and the camera plays it out loud, one after another if several come in. The bot reacts with 👌 once it has been played.</p></div>
       <div class="card"><h3>Object recognition</h3><p>A few seconds after an alarm, its message is edited to say what was seen in the clip, with how sure the detector is: "Seen: person 87%, dog 64%". Runs on the CPU with a small model trained on COCO.</p></div>
       <div class="card"><h3>Bot commands</h3><p>Ask for a snapshot, check machine status, or update the program, only from your configured chat.</p></div>
       <div class="card"><h3>Live graph</h3><p>Optional web page plotting the motion score in real time to help tune the threshold.</p></div>
@@ -74,8 +75,8 @@
 
   <section id="setup">
     <h2>Get started</h2>
-    <p>You need Linux with a V4L2 webcam, a C toolchain, <a href="https://rustup.rs">Rust</a>, and a bot token from <a href="https://t.me/BotFather">@BotFather</a>.</p>
-<pre><code>sudo apt install build-essential linux-libc-dev
+    <p>You need Linux with a V4L2 webcam, a C toolchain, the ALSA development files, <a href="https://rustup.rs">Rust</a>, and a bot token from <a href="https://t.me/BotFather">@BotFather</a>.</p>
+<pre><code>sudo apt install build-essential linux-libc-dev libasound2-dev pkg-config
 git clone https://github.com/HypedMike/security-camera
 cd security-camera
 ./build_linux

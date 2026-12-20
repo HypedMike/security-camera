@@ -13,6 +13,7 @@ It watches the camera, and when it sees motion above a threshold it sends a shor
   - `difference`: compares the last frames pixel by pixel and alarms when the average difference reaches `DIFFERENCE_THRESHOLD`.
 - **Telegram alerts**: the moment motion is detected a message goes out with the time, the detector, its score and a code. In the background the program records the next 5 s of the camera at 2 frames a second (640x480, dithered) and saves them as a GIF in `gifs/`, at most 1 GB: past that the oldest are deleted (the encoder and the store are in [`lib/gif/`](lib/gif/)). React to the alarm message with 👍 and the GIF is sent as a reply (or send `/hd <code>`). Alarms are only spaced by a 5 s cooldown, there is no cap per minute. In a group the bot must be an administrator to see reactions.
 - **Object recognition**: once the GIF clip of an alarm is recorded, 5 of its frames, spread over the whole clip, are looked at by an object detector trained on [COCO](https://cocodataset.org/) (80 kinds of object: people, cars, dogs, cats...), and the alarm message is edited to add what it saw, each kind once with its best certainty in any of the frames: `Seen: person 87%, dog 64%`, or `Seen: nothing recognised`. Only objects of at least 50% are named. It runs in the background, beside the GIF, so the message still goes out at once. The clips of at most `RECOGNITION_MAX_ALARMS` alarms (1 if unset) are looked at at a time; the others wait for their turn. The model is [YOLOX-nano](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0), run on the CPU in Rust by [tract](https://github.com/sonos/tract), with no native library (code in [`lib/recognition/`](lib/recognition/)). It is not in the repository: on the first run it is downloaded from the YOLOX GitHub release to `models/yolox_nano.onnx` (3.6 MB) and checked against its SHA-256; if that fails, the bot says so on Telegram once, with the reason, the alarms work as before and the download is tried again at the next start. When the objects of an alarm can't be looked for (no model, or still loading just after a start), its message is edited to say `Seen: could not tell (...)` with the reason. Set `OBJECT_RECOGNITION=false` in `.env` to turn it off.
+- **Voice notes on the speakers**: a voice note (recorded with the microphone button) sent to the chat is played on the default audio output of the machine. Voice notes that come while one is playing wait their turn and are played in the order they came. Once a voice note has been played the bot reacts to it with 👌; if it can't be played (no speaker, download failed...) it says so in the chat. Only voice notes are played, not audio files or videos. They are Ogg Opus files, decoded in Rust with no native codec library and played with [cpal](https://crates.io/crates/cpal) (code in [`lib/voice/`](lib/voice/)). In a group, Telegram only sends voice notes to a bot that is an administrator or has its privacy mode turned off (@BotFather, `/setprivacy`). Set `VOICE_NOTES=false` in `.env` to turn it off.
 - **Telegram commands**, accepted only from the configured chat:
 
   | Command   | What it does                                          |
@@ -39,7 +40,7 @@ It watches the camera, and when it sees motion above a threshold it sends a shor
 
 - Linux (a V4L2 camera, `/dev/video*`) or macOS (AVFoundation; grant the camera permission when asked). The camera is read by [`lib/my_video/`](lib/my_video/) with [nokhwa](https://crates.io/crates/nokhwa)
 - Rust (https://rustup.rs)
-- A C toolchain, for the camera library: `sudo apt install build-essential linux-libc-dev`
+- A C toolchain, for the camera library, and the ALSA development files, for the speakers: `sudo apt install build-essential linux-libc-dev libasound2-dev pkg-config` (on macOS nothing more is needed)
 - A Telegram bot token and your chat id (see below)
 
 ## Setup
@@ -83,6 +84,7 @@ Settings live in `.env` (see [`.env.example`](.env.example)).
 | `PRINT_DIFFERENCES`       | no       | Print every frame's motion score to the console                     |
 | `PRINT_ALARMS`            | no       | Print a line to the console whenever an alarm is set off            |
 | `PRINT_TELEGRAM_MESSAGES` | no       | Print every Telegram message received from the chat                 |
+| `VOICE_NOTES`             | no       | Play the voice notes sent to the chat on the speakers; on unless `false` |
 | `MINI_APP_URL`            | no       | Public https address of the mini app; empty turns it off            |
 
 Flag: `-fetch-camera` lists the cameras again and lets you choose a different one.
