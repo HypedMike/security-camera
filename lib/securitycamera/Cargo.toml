@@ -21,6 +21,7 @@ my_video = { path = "../my_video" }
 recognition = { path = "../recognition" }
 recorder = { path = "../recorder" }
 streaming = { path = "../streaming" }
+voice = { path = "../voice" }
 
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ctrlc = "3"

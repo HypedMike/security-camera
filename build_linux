@@ -15,6 +15,11 @@ if ! command -v gcc >/dev/null || [ ! -f /usr/include/linux/videodev2.h ]; then
 	echo "missing C toolchain, run: sudo apt install build-essential linux-libc-dev" >&2
 	exit 1
 fi
+# the sound library, to play the Telegram voice notes on the speakers
+if ! command -v pkg-config >/dev/null || ! pkg-config --exists alsa; then
+	echo "missing ALSA development files, run: sudo apt install libasound2-dev pkg-config" >&2
+	exit 1
+fi
 
 (cd lib && cargo build --release -p securitycamera)
 
