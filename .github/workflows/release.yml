@@ -1,0 +1,55 @@
+# Builds the program for Linux x86_64 on every push to main and publishes it as
+# the release build-<commit>. The update script downloads it from there, so the
+# camera machine doesn't have to compile anything.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # not ubuntu-latest: the program needs at least the glibc of the system it is
+    # built on, so a newer one here could stop it from running on the camera machine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential linux-libc-dev libasound2-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lib
+      - run: ./build_linux
+      - run: |
+          mkdir out
+          mv securitycamera out/securitycamera-linux-x86_64
+          cd out
+          sha256sum securitycamera-linux-x86_64 > securitycamera-linux-x86_64.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: securitycamera
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  # apart from the build, so that only this job can write to the repository
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: securitycamera
+          path: out
+      - run: |
+          gh release create "build-$GITHUB_SHA" out/* \
+            --target "$GITHUB_SHA" \
+            --title "Build ${GITHUB_SHA::7}" \
+            --notes "Linux x86_64 build of $GITHUB_SHA, installed by /update."
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

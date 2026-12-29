@@ -137,7 +137,7 @@ pub const BRIGHTNESS_MIN: u32 = 20;
 pub const BRIGHTNESS_MAX: u32 = 400;
 pub const BRIGHTNESS_STEP: u32 = 10;
 
-/// The script /update runs to pull and rebuild the program.
+/// The script /update runs to pull the code and get the program built from it.
 pub const UPDATE_SCRIPT: &str = "./update";
 
 /// How long the update script may run.

@@ -23,7 +23,7 @@ It watches the camera, and when it sees motion above a threshold it sends a shor
   | `/alarms` | Lists the latest 10 alarms: whether their GIF is recording, ready or sent (`/queue` still works). The alarm log is in [`lib/alarmlog/`](lib/alarmlog/) |
   | `/hd <code>` | Sends the GIF of the alarm with that code, the same as a 👍 on the alarm message |
   | `/app`    | Sends a button that opens the mini app (live view and motion graph) |
-  | `/update` | Pulls the latest code, rebuilds and restarts          |
+  | `/update` | Pulls the latest code, installs its build and restarts |
   | `/pause`  | Stops sending alarms (the camera keeps running)       |
   | `/resume` | Starts sending alarms again                           |
   | `/edit_config [json]` | Without arguments, sends all the settings as JSON (detector, thresholds, frame counts, cooldown, alarm GIF length, speed and quality, snapshot quality, brightness, ignore areas). Followed by that JSON, changes them and saves them in `settings.json`, so they survive a restart (`paused` is not saved); keys left out keep their value and nothing changes if any value is invalid |
@@ -67,6 +67,15 @@ It watches the camera, and when it sees motion above a threshold it sends a shor
    ```
 
 On start the bot sends "Security camera is up and running on `<host>`". Press `Ctrl+C` to stop.
+
+## Updating
+
+`/update` in the chat (or `./update` in the repository, followed by a restart) pulls the latest code and gets the program built from it:
+
+- On Linux x86_64 nothing is compiled on the machine. Every push to `main` is built by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)) and published as the release `build-<commit>`; the script downloads the one of the commit it pulled and checks its SHA-256 and that the machine has the libraries it needs (Ubuntu 24.04 or newer, or another system with glibc 2.39 or newer, and `libasound2`). The build takes some minutes after a merge: until it is there, `/update` says so and the old version keeps running.
+- Elsewhere the program is built from the code, as in the setup.
+
+To build it on the machine anyway, run `./build_linux`.
 
 ## Configuration
 
