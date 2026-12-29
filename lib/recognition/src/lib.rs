@@ -177,10 +177,13 @@ pub fn combine(pictures: &[Vec<Seen>]) -> Vec<Seen> {
     all
 }
 
-/// For a message: "person 87%, dog 64%", or "holy spirit🕊️".
+/// What a message says when no object is recognised.
+pub const NOTHING_SEEN: &str = "holy spirit🕊️";
+
+/// For a message: "person 87%, dog 64%", or [`NOTHING_SEEN`].
 pub fn describe(seen: &[Seen]) -> String {
     if seen.is_empty() {
-        return "holy spirit🕊️".into();
+        return NOTHING_SEEN.into();
     }
     seen.iter()
         .map(|s| format!("{} {:.0}%", s.label, s.score * 100.0))
@@ -275,7 +278,7 @@ mod tests {
         ]);
         assert_eq!(all, vec![s("person", 0.9), s("dog", 0.7)]);
         assert_eq!(describe(&all), "person 90%, dog 70%");
-        assert_eq!(describe(&[]), "holy spirit🕊️");
+        assert_eq!(describe(&[]), NOTHING_SEEN);
     }
 
     #[test]
