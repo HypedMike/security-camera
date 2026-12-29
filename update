@@ -1,17 +1,69 @@
 #!/usr/bin/env bash
-# Pulls the latest code and rebuilds the security camera. The running program
-# calls this for the /update Telegram command and restarts itself afterwards.
+# Pulls the latest code and gets the security camera built from it. The running
+# program calls this for the /update Telegram command and restarts itself
+# afterwards.
+#
+# On Linux x86_64 nothing is compiled here: the program is downloaded from the
+# release that .github/workflows/release.yml publishes for every commit on main.
+# Elsewhere it is built from the code.
 set -euo pipefail
 cd "$(dirname "$0")"
+
+repo=https://github.com/HypedMike/security-camera
+releases=${RELEASES_URL:-$repo/releases/download}
+file=securitycamera-linux-x86_64
+
+# Downloads the build of the commit $1 and puts it in place of ./securitycamera.
+download() {
+	local url=$releases/build-$1 status missing
+	if ! command -v curl >/dev/null; then
+		echo "curl not found, run: sudo apt install curl" >&2
+		return 1
+	fi
+	dir=$(mktemp -d) # not local: the trap runs after the function
+	trap 'rm -rf "$dir"' EXIT
+
+	# the checksum first: it is small, and tells whether the build is there
+	status=$(curl -sSL --retry 3 --connect-timeout 20 -o "$dir/$file.sha256" -w '%{http_code}' "$url/$file.sha256")
+	if [ "$status" = 404 ]; then
+		echo "GitHub has no build of ${1:0:7} yet: it takes some minutes after a merge, try again later." >&2
+		echo "If it still isn't there, look at $repo/actions/workflows/release.yml" >&2
+		return 1
+	elif [ "$status" != 200 ]; then
+		echo "can't download the build of ${1:0:7}: HTTP $status" >&2
+		return 1
+	fi
+	curl -fsSL --retry 3 --connect-timeout 20 -o "$dir/$file" "$url/$file"
+	(cd "$dir" && sha256sum --check --quiet "$file.sha256")
+
+	# a system library that is missing or too old would only show after the
+	# restart, when there is no program left to say so on Telegram
+	chmod 755 "$dir/$file"
+	missing=$(ldd "$dir/$file" 2>&1 | grep "not found" || true)
+	if [ -n "$missing" ]; then
+		echo "the build can't run on this machine:" >&2
+		echo "$missing" >&2
+		return 1
+	fi
+
+	# copy to a new name and rename it: a running program can't be written to,
+	# but it can be replaced
+	cp "$dir/$file" securitycamera.new
+	mv -f securitycamera.new securitycamera
+}
 
 before=$(git rev-parse --short HEAD)
 git pull --ff-only
 after=$(git rev-parse --short HEAD)
 
-./build_linux
+case "$(uname -s) $(uname -m)" in
+"Linux x86_64") download "$(git rev-parse HEAD)" ;;
+Darwin*) ./build_macos ;;
+*) ./build_linux ;;
+esac
 
 if [ "$before" = "$after" ]; then
-	echo "already at $after, rebuilt"
+	echo "already at $after, installed again"
 else
 	echo "updated $before -> $after"
 fi

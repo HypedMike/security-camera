@@ -12,7 +12,7 @@
 //! /app     opens the mini app with the live view and the motion graph
 //! /language [code]  shows the language of the daily message, or changes it (and saves it)
 //! /speaker [n]  lists the audio outputs the voice notes can be played on, or chooses one (and saves it)
-//! /update  pulls, rebuilds and restarts the program
+//! /update  pulls, installs the new build and restarts the program
 //! ```
 
 use std::sync::atomic::{AtomicBool, Ordering};
