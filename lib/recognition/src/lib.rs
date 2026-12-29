@@ -177,10 +177,10 @@ pub fn combine(pictures: &[Vec<Seen>]) -> Vec<Seen> {
     all
 }
 
-/// For a message: "person 87%, dog 64%", or "nothing recognised".
+/// For a message: "person 87%, dog 64%", or "holy spirit🕊️".
 pub fn describe(seen: &[Seen]) -> String {
     if seen.is_empty() {
-        return "nothing recognised".into();
+        return "holy spirit🕊️".into();
     }
     seen.iter()
         .map(|s| format!("{} {:.0}%", s.label, s.score * 100.0))
@@ -275,7 +275,7 @@ mod tests {
         ]);
         assert_eq!(all, vec![s("person", 0.9), s("dog", 0.7)]);
         assert_eq!(describe(&all), "person 90%, dog 70%");
-        assert_eq!(describe(&[]), "nothing recognised");
+        assert_eq!(describe(&[]), "holy spirit🕊️");
     }
 
     #[test]

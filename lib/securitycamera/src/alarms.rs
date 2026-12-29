@@ -838,7 +838,7 @@ pub(crate) mod tests {
         );
         match rx.recv_timeout(WAIT).expect("the message was not changed") {
             Sent::Edit(101, edited) => {
-                assert!(edited.ends_with("\nSeen: nothing recognised"), "{edited}")
+                assert!(edited.ends_with("\nSeen: holy spirit🕊️"), "{edited}")
             }
             other => panic!("{other:?}"),
         }
